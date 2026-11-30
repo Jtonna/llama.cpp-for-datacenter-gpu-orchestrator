@@ -57,13 +57,26 @@ This file has two parts: the change log (what and why, oldest change first), the
 - **How Potluck uses it:** it sets required mode when workers read the file, reads the progress lines for its load progress, and turns the two failure tokens into a named load failure.
 - **Effect (by design, not measured):** in required mode a misconfigured worker fails the load before any tensor data is sent; a worker that stops answering makes the host abort after a bounded wait (60 s plus 1 s per 8 MiB requested, by default).
 
+## 5. Moved onto current upstream, carrying two upstream pull requests (2026-11-29, `72a990300`)
+
+- **What Potluck needed:** models of a new architecture (`inkling2_loop`, for example Inkling 2 Mini) split across Vulkan workers. Upstream added the architecture after the fork's previous base, so the fork had to move.
+- **What went wrong on the way:** through RPC workers on Vulkan the model loaded but its output was wrong, while the same file was correct on a CPU and on a CPU worker. Two causes, both in upstream code:
+  - The RPC device told the scheduler that every operation is supported (a stub that returned true). A local backend that cannot run an operation says so and the scheduler runs it elsewhere; through RPC it was sent to the worker anyway and computed wrongly. Seen first as a `SCALE` on a non-contiguous source, then as `MUL_MAT_ID` on weights that carry a quantisation scale.
+  - Vulkan cannot yet run a matrix multiply whose weights carry a quantisation scale (upstream `a38695013` added the scale and made Vulkan refuse it). Once workers answered truthfully, those multiplies ran on the host's CPU: correct, but about a third of the speed.
+- **What the fork changed:** all of the fork's own changes were moved onto upstream `9a278b02b` (2026-11-30). Changes 1 and 2 applied as they were. Changes 3 and 4 are now one commit, ported to upstream's reworked RPC request handling. On top, the fork carries two upstream pull requests that are open at the time of writing, unchanged apart from merge conflicts:
+  - [#32532](https://github.com/ggml-org/llama.cpp/pull/32532) `rpc : add SUPPORTS_OP command`: the host asks each worker which operations its backend supports and caches the answers.
+  - [#29791](https://github.com/ggml-org/llama.cpp/pull/29791) `vulkan: add fp8 and scaled matmul support`: Vulkan runs those multiplies on the GPU.
+- **How Potluck uses it:** nothing to set. Host and workers must come from this build: the RPC protocol version is now 11.0.0.
+- **Measured effect:** Inkling 2 Mini (IQ4_XS file) on two game consoles as Vulkan workers, a CPU-only host, context 4096, `--tensor-split 6,43`, measured on 2026-11-29 and 30 with hand-started programs, not through Potluck. Previous fork build: wrong output, 1 token/s. This base without the two pull requests: wrong output. With #32532 only: correct output, 6.9 tokens/s. With both: correct output, 20.7 tokens/s over a 400-token answer. With both and direct file load in required mode: the same, and each worker read its share itself (`[file_load] done`, all tensors). Not yet measured on this base: the CUDA build, other models, larger contexts, load times.
+- **To do when upstream merges them:** move the fork onto the new upstream and drop the two carried commits.
+
 ## Measured results
 
 These are measurements on the fork's authors' own cluster and network, not general benchmarks. Other hardware or networks will give different numbers.
 
 ### Parallel upload (change 1)
 
-Test setup: one server with a 2.5 GbE wired link to a switch and up to three game consoles as GPU workers with 1 GbE each; stock upstream `0a76757` against the same commit with change 1 only; validated on 2026-11-19.
+Test setup: one server with a 2.5 GbE wired link to a switch and up to three game consoles as GPU workers with 1 GbE each; stock upstream `0a76757` (the fork's base at that time) against the same commit with change 1 only; validated on 2026-11-19.
 
 | Profile | Stock | Patched | Speed-up |
 |---|---|---|---|
@@ -106,13 +119,25 @@ No same-day comparison against the socket-upload path exists yet, so no speed-up
 
 ## Upstream base and commits
 
-The fork's commits sit on upstream commit [`0a76757469ea94ad5f88d14e18cc7370b9931f99`](https://github.com/ggml-org/llama.cpp/commit/0a76757469ea94ad5f88d14e18cc7370b9931f99) (RPC protocol 10.0.0). To list everything the fork adds:
+The fork's commits sit on upstream commit [`9a278b02b83d476d7c9758c8c91e32392f896e66`](https://github.com/ggml-org/llama.cpp/commit/9a278b02b83d476d7c9758c8c91e32392f896e66) (2026-11-30). The RPC protocol version of this build is 11.0.0: upstream's is 10 at that commit, and the carried pull request #32532 raises it. To list everything the fork adds:
 
 ```sh
-git log 0a76757469ea..potluck
+git log --first-parent 9a278b02b83d..potluck
 ```
 
-Besides the eight commits below, that list contains only commits that change CI and documentation: three of 2026-11-22 replace upstream's CI workflows with this fork's release workflow and add [docs/potluck-builds.md](docs/potluck-builds.md), and the others add and update the README notice, [FORK_CHANGES.md](FORK_CHANGES.md) and this file.
+`potluck` was moved onto this base with a merge commit (`72a990300`) whose first parent is the new line and whose second parent is the previous `potluck` history (the same changes on upstream `0a76757`, protocol 10.0.0), so nothing was force-pushed and the old commits stay reachable. The commit ids in Part 1 are the original ones from that history. On the current base:
+
+| Original commits | On the current base | What |
+|---|---|---|
+| `6cff7a968` | `a890dd6e8` | Change 1, parallel upload |
+| `74ab8e0d0`, `a01665d30` | `0dbe1ac06`, `9ff6d8b9c` | Change 2, the two loader fixes |
+| `4b46c3c8c`, `cb26f3b4d`, `4c2f23594`, `fb295a157`, `03c9c2820` | `ee54d8c49` (one commit) | Changes 3 and 4, direct file load, ported to upstream's reworked RPC request handling |
+| (upstream pull request #32532) | `5a6cc43a6` | Carried: `rpc : add SUPPORTS_OP command` |
+| (upstream pull request #29791) | `c9c02787e` | Carried: `vulkan: add fp8 and scaled matmul support`, the pull request's five commits as one |
+
+Besides these, the list contains only commits that change CI and documentation: they replace upstream's CI workflows with this fork's release workflow, add [docs/potluck-builds.md](docs/potluck-builds.md), and add and update the README notice, [FORK_CHANGES.md](FORK_CHANGES.md) and this file.
+
+The original eight commits, for reference:
 
 | Commit | Date | Purpose |
 |---|---|---|
@@ -125,7 +150,7 @@ Besides the eight commits below, that list contains only commits that change CI 
 | `fb295a157` | 2026-11-20 | Direct file load: required mode, announced load totals, finer progress |
 | `03c9c2820` | 2026-11-20 | Optional load digest for direct file load; sanitised client strings in worker logs |
 
-Together they touch seven files: `src/llama-model-loader.cpp`, `src/llama-model-loader.h`, `src/llama-model.cpp`, `ggml/include/ggml-rpc.h`, `ggml/src/ggml-rpc/ggml-rpc.cpp`, `tools/rpc/rpc-server.cpp` and `tools/server/server-context.cpp`.
+Together the fork's own changes touch seven files: `src/llama-model-loader.cpp`, `src/llama-model-loader.h`, `src/llama-model.cpp`, `ggml/include/ggml-rpc.h`, `ggml/src/ggml-rpc/ggml-rpc.cpp`, `tools/rpc/rpc-server.cpp` and `tools/server/server-context.cpp`.
 
 ## Parallel upload
 
@@ -133,7 +158,7 @@ Together they touch seven files: `src/llama-model-loader.cpp`, `src/llama-model-
 - **Files.** `src/llama-model-loader.cpp`, `src/llama-model-loader.h`, `src/llama-model.cpp`.
 - **Does not touch.** Anything under `ggml/src/ggml-rpc/`, `ggml-rpc.h`, the RPC messages, commands or protocol version, or `--tensor-split`.
 - **Limits.** The asynchronous set is used only on the mmap path and not with `check_tensors`. Without mmap the threads still run at the same time, but each tensor is read under the file lock and sent with a blocking set; upstream's pinned-memory staging for devices that offer host buffers is unchanged. Only the mmap path with RPC workers was measured.
-- **Compatibility.** Works with stock `rpc-server` of the same protocol version. No flags or environment variables.
+- **Compatibility.** The change itself works with a stock `rpc-server` of the same protocol version. This build as a whole is protocol 11.0.0 (see change 5), so in practice host and workers both come from it. No flags or environment variables.
 - **History.** A first version against upstream `330f0189c` (protocol 8) is kept on the `ps5-parallel-upload` branch. Rebased onto `0a76757` the patch became smaller, because upstream had added a server-advertised hash-cache flag ([`cf92c132`](https://github.com/ggml-org/llama.cpp/commit/cf92c132)), so the first version's changes to `ggml-rpc.cpp` were no longer needed.
 
 ## Loader fixes
@@ -171,19 +196,19 @@ Together they touch seven files: `src/llama-model-loader.cpp`, `src/llama-model-
 | `1 << 6` | Current extension: file identity check plus file load. Set by workers started with `--model-dir`. |
 | `1 << 5` | `RPC_DISPATCHER_FLAGS_FILE_LOAD_TOTALS`: the worker accepts announced totals and returns a reason code. Advertised together with `1 << 6`. |
 
-Every command sent on the wire keeps its number and message layout, and the protocol version stays 10.0.0, as upstream.
+On the current base the two commands are numbered after `RPC_CMD_SUPPORTS_OP`, the command that the carried pull request #32532 adds with the number upstream gives it, and the protocol version is 11.0.0. Builds of this fork on the previous base (protocol 10.0.0) numbered the two commands differently and do not interoperate with this one; the version check at connect refuses the pair.
 
-**Compatibility with stock peers.** A stock worker never sets these bits, so a fork host sends it the weights over the socket, in parallel with the other workers (in required mode the load fails with `no_capability`). A stock host ignores the bits and never sends the new commands, so a fork worker serves it as stock. First-version peers never use file load with current peers; second-version peers (`1 << 6` only, `cb26f3b4d` to `4c2f23594`) interoperate with current ones without totals.
+**Compatibility with stock peers.** These rules apply between peers of the same protocol version; a stock upstream build is protocol 10 until #32532 merges there, so today it is refused at connect. A stock worker never sets these bits, so a fork host sends it the weights over the socket, in parallel with the other workers (in required mode the load fails with `no_capability`). A stock host ignores the bits and never sends the new commands, so a fork worker serves it as stock. First-version peers never use file load with current peers; second-version peers (`1 << 6` only, `cb26f3b4d` to `4c2f23594`) interoperate with current ones without totals.
 
 **Files.** `ggml/include/ggml-rpc.h`, `ggml/src/ggml-rpc/ggml-rpc.cpp`, `tools/rpc/rpc-server.cpp`, `src/llama-model-loader.cpp`, `src/llama-model-loader.h`, `src/llama-model.cpp`, `tools/server/server-context.cpp` (load progress line only).
 
-**Does not touch.** Tensor allocation, `--tensor-split`, compute and inference, upstream's existing RPC commands, and the protocol version.
+**Does not touch.** Tensor allocation, `--tensor-split`, compute and inference, and upstream's existing RPC commands. (The protocol version changes with the carried pull request, not with direct file load.)
 
 ## Branches
 
 | Branch | What it is |
 |---|---|
-| `potluck` | Default branch and production line: all eight changes, the release workflow and this documentation. Build from this. Called `ps5-direct-pull` until 23 November 2026 (UTC). |
+| `potluck` | Default branch and production line: all the fork's changes on the current upstream base, the two carried upstream pull requests, the release workflow and this documentation. Build from this. Called `ps5-direct-pull` until 23 November 2026 (UTC). |
 | `master` | An older upstream commit plus four older documentation-only commits. No code changes; not used for builds. |
 | `ps5-parallel-upload` | The original single patch for change 1 (`27a46715d`) on the older upstream base `330f0189c` (protocol 8). Kept for reference. |
 
@@ -198,6 +223,9 @@ Release builds of `llama-server` and `rpc-server` are made by this repository's 
 MIT, unchanged from upstream. The [LICENSE](LICENSE) file is kept as upstream ships it.
 
 ## Known open questions
+
+- On the current base only one model on two Vulkan workers has been run (change 5). The CUDA build, other models, larger contexts and load times are not yet measured on it.
+- Change 5's speed (20.7 tokens/s) has not been profiled: whether any operation still runs on the host, and how much the settings used leave unused, is not known.
 
 - The file identity check samples the model file and does not prove that every tensor arrived intact on every device. Verifying loaded weights (per-tensor digests) is an open research question, tracked in [issue 1](https://github.com/Jtonna/llama.cpp-for-datacenter-gpu-orchestrator/issues/1).
 - One real direct load produced wrong model output although the byte counts were identical (`03c9c2820`). Its cause was not established: the sampled identity check cannot tell a wrong read from a fault after loading. The optional load digest was added so that the bytes a worker loaded can be compared across loads and workers.
