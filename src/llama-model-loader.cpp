@@ -1737,12 +1737,19 @@ bool llama_model_loader::load_all_data(
         llama_progress_callback progress_callback,
         void * progress_callback_user_data) {
     if (files.empty()) {
+        // set_tensor_data does not have to be thread-safe
+        std::lock_guard<std::mutex> lock(load_mutex);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             set_tensor_data(t, set_tensor_data_ud);
         }
         return true;
     }
     GGML_ASSERT(size_data != 0 && "call init_mappings() first");
+
+    {
+        std::lock_guard<std::mutex> lock(load_mutex);
+        n_load_active++;
+    }
 
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
 
@@ -1871,8 +1878,14 @@ bool llama_model_loader::load_all_data(
             continue;
         }
 
+        if (load_cancelled) {
+            return false;
+        }
+
         if (progress_callback) {
+            std::lock_guard<std::mutex> lock(load_mutex);
             if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                load_cancelled = true;
                 return false;
             }
         }
@@ -1905,6 +1918,8 @@ bool llama_model_loader::load_all_data(
             if (buf_mmap && cur->data == nullptr) {
                 ggml_backend_tensor_alloc(buf_mmap, cur, data);
 
+                std::lock_guard<std::mutex> lock(load_mutex);
+
                 // locking a lazy tensor would fault all of it in, which is what lazy avoids
                 if (lmlocks && !lazy.has(cur)) {
                     const auto & lmlock = lmlocks->at(weight->idx);
@@ -1921,8 +1936,11 @@ bool llama_model_loader::load_all_data(
             const auto & file = files.at(weight->idx);
 
             if (ggml_backend_buffer_is_host(cur->buffer)) {
-                file->seek(weight->offs, SEEK_SET);
-                file->read_raw(cur->data, n_size);
+                {
+                    std::lock_guard<std::mutex> lock(file_mutex);
+                    file->seek(weight->offs, SEEK_SET);
+                    file->read_raw(cur->data, n_size);
+                }
                 if (check_tensors) {
                     validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
                         return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
@@ -1935,7 +1953,6 @@ bool llama_model_loader::load_all_data(
                     alignment = file->read_alignment();
                     size_t aligned_offset = offset & ~(alignment - 1);
                     size_t offset_from_alignment = offset - aligned_offset;
-                    file->seek(aligned_offset, SEEK_SET);
 
                     // Calculate aligned read boundaries
                     size_t read_start = aligned_offset;
@@ -1954,7 +1971,12 @@ bool llama_model_loader::load_all_data(
                         ggml_backend_event_synchronize(events[buffer_idx]);
 
                         // Read aligned chunk from file
-                        file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
+                        // other threads can move the file position between two chunks, so seek before each one
+                        {
+                            std::lock_guard<std::mutex> lock(file_mutex);
+                            file->seek(aligned_offset + bytes_read, SEEK_SET);
+                            file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
+                        }
 
                         // Calculate actual data portion (excluding alignment padding)
                         uintptr_t ptr_data = ptr_dest_aligned;
@@ -2001,8 +2023,11 @@ bool llama_model_loader::load_all_data(
                         }
                     }
                     uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(read_buf.get()), align);
-                    file->seek(aligned_offset, SEEK_SET);
-                    file->read_raw_unsafe(read_dst, read_size);
+                    {
+                        std::lock_guard<std::mutex> lock(file_mutex);
+                        file->seek(aligned_offset, SEEK_SET);
+                        file->read_raw_unsafe(read_dst, read_size);
+                    }
 
                     const uint8_t * data = read_dst + pad;
                     ggml_backend_tensor_set(cur, data, 0, n_size);
@@ -2013,7 +2038,10 @@ bool llama_model_loader::load_all_data(
             }
         }
 
-        size_done += n_size;
+        {
+            std::lock_guard<std::mutex> lock(load_mutex);
+            size_done += n_size;
+        }
     }
 
     // free temporary resources used for async uploads
@@ -2040,7 +2068,18 @@ bool llama_model_loader::load_all_data(
     }
 
     // check if this is the last call and do final cleanup
-    if (size_done >= size_data) {
+    // other threads can still read from the mappings until they leave this function
+    bool is_last = false;
+    {
+        std::lock_guard<std::mutex> lock(load_mutex);
+        n_load_active--;
+        if (n_load_active == 0 && size_done >= size_data && !load_finished) {
+            load_finished = true;
+            is_last = true;
+        }
+    }
+
+    if (is_last) {
         // unmap offloaded tensors and metadata
         if (use_mmap) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {

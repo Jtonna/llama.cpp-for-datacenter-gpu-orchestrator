@@ -9,9 +9,11 @@
 
 #include "ggml-cpp.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
@@ -138,6 +140,15 @@ struct llama_model_loader {
     size_t size_done = 0;
     size_t size_data = 0;
     std::vector<std::pair<size_t, size_t>> mmaps_used;
+
+    // load_all_data can run on several threads at the same time, one per context
+    // load_mutex guards size_done, mmaps_used, the mlocks, the progress callback and the final cleanup
+    // file_mutex makes each seek + read on the shared file handles one step
+    std::mutex        load_mutex;
+    std::mutex        file_mutex;
+    std::atomic<bool> load_cancelled = false;
+    int               n_load_active  = 0;
+    bool              load_finished  = false;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {

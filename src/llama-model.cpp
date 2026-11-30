@@ -26,12 +26,14 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <exception>
 #include <functional>
 #include <map>
 #include <numeric>
@@ -39,6 +41,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
@@ -2142,9 +2145,39 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         });
     }
 
-    // load tensor data
-    for (auto & [ctx, bufs] : ctx_bufs) {
-        if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
+    // load tensor data, one thread per context, so that the data of each device is uploaded at the same time
+    {
+        std::vector<std::exception_ptr> errors(ctx_bufs.size());
+        std::atomic<bool> cancelled = false;
+
+        auto load_ctx = [&](size_t i) {
+            try {
+                if (!ml.load_all_data(ctx_bufs[i].first, ctx_bufs[i].second, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
+                    cancelled = true;
+                }
+            } catch (...) {
+                errors[i] = std::current_exception();
+                ml.load_cancelled = true;
+            }
+        };
+
+        std::vector<std::thread> workers;
+        for (size_t i = 1; i < ctx_bufs.size(); i++) {
+            workers.emplace_back(load_ctx, i);
+        }
+        if (!ctx_bufs.empty()) {
+            load_ctx(0);
+        }
+        for (auto & worker : workers) {
+            worker.join();
+        }
+
+        for (auto & error : errors) {
+            if (error) {
+                std::rethrow_exception(error);
+            }
+        }
+        if (cancelled) {
             return false;
         }
     }
