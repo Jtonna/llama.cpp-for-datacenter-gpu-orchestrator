@@ -2002,7 +2002,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    // when RPC servers read their share from their own copy of the file, prefetching the whole mapping
+    // (MAP_POPULATE / WILLNEED) would still pull every byte through this host, e.g. over NFS
+    bool prefetch = true;
+    if (!ml.no_alloc && ml.init_rpc_file_load()) {
+        LLAMA_LOG_INFO("%s: RPC file load enabled, not prefetching the model mapping\n", __func__);
+        prefetch = false;
+    }
+    ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -2145,6 +2152,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             return !bufs.empty() && !ggml_backend_buffer_is_host(bufs[0]);
         });
     }
+
+    // RPC direct file load: verify the servers' copies and announce the load totals, on the buffers' connections
+    ml.prepare_rpc_file_load();
 
     // load tensor data — if more than one (ctx, bufs) pair exists, run each in its
     // own thread so independent RPC endpoints fill their dispatcher queues concurrently

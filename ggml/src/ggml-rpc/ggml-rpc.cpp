@@ -2,6 +2,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpp.h"
+#include "gguf.h"
 #include "transport.h"
 #include "log.h"
 
@@ -79,6 +80,9 @@ enum rpc_cmd {
     RPC_CMD_COMM_INIT,
     RPC_CMD_COMM_ALLREDUCE,
     RPC_CMD_COMM_FREE,
+    // fork extension: only sent when the server advertises RPC_DISPATCHER_FLAGS_SET_TENSOR_FILE
+    RPC_CMD_SET_TENSOR_FILE,
+    RPC_CMD_FILE_IDENTITY,
     RPC_CMD_NONE,
     RPC_CMD_COUNT,
 };
@@ -110,6 +114,8 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
         case RPC_CMD_COMM_INIT:         return "COMM_INIT";
         case RPC_CMD_COMM_ALLREDUCE:    return "COMM_ALLREDUCE";
         case RPC_CMD_COMM_FREE:         return "COMM_FREE";
+        case RPC_CMD_SET_TENSOR_FILE:   return "SET_TENSOR_FILE";
+        case RPC_CMD_FILE_IDENTITY:     return "FILE_IDENTITY";
         case RPC_CMD_NONE:              return "NONE";
         default:                        return "UNKNOWN";
     }
@@ -129,6 +135,16 @@ struct rpc_msg_hello_req {
 // server feature flags in rpc_msg_hello_rsp::flags
 enum rpc_dispatcher_flags : uint8_t {
     RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH = 1 << 0, // client should try SET_TENSOR_HASH before sending tensor data
+    // fork extension (high bits to stay clear of upstream flag allocations): the server was started
+    // with --model-dir and accepts RPC_CMD_FILE_IDENTITY + RPC_CMD_SET_TENSOR_FILE. Stock clients ignore unknown bits.
+    // 1 << 7 was the first version of the extension (file size check only); it is no longer advertised,
+    // so clients of that version keep sending tensor data to these servers instead of skipping the check.
+    RPC_DISPATCHER_FLAGS_SET_TENSOR_FILE  = 1 << 6,
+    // fork extension, third version: only set together with SET_TENSOR_FILE. The server also accepts the extended
+    // FILE_IDENTITY request (rpc_msg_file_identity_ext trailer: load totals) and answers it with
+    // rpc_msg_file_identity_rsp_ext (refusal reason). Second-version clients do not know the bit and keep sending the
+    // plain request, which these servers still accept; to second-version servers new clients send the plain request.
+    RPC_DISPATCHER_FLAGS_FILE_LOAD_TOTALS = 1 << 5,
 };
 
 struct rpc_msg_hello_rsp {
@@ -215,6 +231,57 @@ struct rpc_msg_set_tensor_hash_req {
 
 struct rpc_msg_set_tensor_hash_rsp {
     uint8_t result;
+};
+
+// RPC_CMD_SET_TENSOR_FILE request: this header followed by path_len bytes of path (no NUL)
+// the server reads [file_offset, file_offset + size) of its own copy of the file into
+// [offset, offset + size) of the tensor
+struct rpc_msg_set_tensor_file_req {
+    rpc_tensor tensor;
+    uint64_t offset;      // offset inside the tensor
+    uint64_t size;        // number of bytes
+    uint64_t file_offset; // offset inside the file
+    uint64_t file_size;   // total size of the client's file, the server's copy must match
+    uint32_t path_len;
+};
+
+struct rpc_msg_set_tensor_file_rsp {
+    uint8_t result; // 1 = data loaded, 0 = refused or failed (client must send the data itself)
+};
+
+// RPC_CMD_FILE_IDENTITY request: this header followed by path_len bytes of path (no NUL).
+// Must succeed for a file before the server accepts RPC_CMD_SET_TENSOR_FILE for it (see rpc_file_digest)
+struct rpc_msg_file_identity_req {
+    uint64_t file_size; // total size of the client's file
+    uint64_t head_size; // bytes at the start of the file hashed in full (GGUF header, metadata, tensor infos)
+    uint64_t digest;    // rpc_file_digest of the client's file
+    uint32_t path_len;
+};
+
+struct rpc_msg_file_identity_rsp {
+    uint8_t  result; // 1 = same file, 0 = refused or different (client must send the data itself)
+    uint64_t digest; // rpc_file_digest of the server's copy, 0 if it was not found or could not be read
+};
+
+// Extended RPC_CMD_FILE_IDENTITY (only to servers with RPC_DISPATCHER_FLAGS_FILE_LOAD_TOTALS): the plain request,
+// path included, followed by this trailer. The server tells the two forms apart by the exact message length
+// (sizeof(req) + path_len, or that + sizeof(ext)) and answers the extended form with rpc_msg_file_identity_rsp_ext.
+struct rpc_msg_file_identity_ext {
+    uint64_t n_tensors; // tensors the client will load from this file on this server with SET_TENSOR_FILE
+    uint64_t n_bytes;   // their total size in bytes
+};
+
+enum rpc_file_identity_reason : uint8_t {
+    RPC_FILE_IDENTITY_OK            = 0,
+    RPC_FILE_IDENTITY_REFUSED       = 1, // no --model-dir, not found / outside it, unreadable, bad head size
+    RPC_FILE_IDENTITY_SIZE_MISMATCH = 2,
+    RPC_FILE_IDENTITY_DIGEST_MISMATCH = 3,
+};
+
+struct rpc_msg_file_identity_rsp_ext {
+    uint8_t  result; // same as rpc_msg_file_identity_rsp (the plain response is a prefix of this one)
+    uint64_t digest;
+    uint8_t  reason; // rpc_file_identity_reason
 };
 
 struct rpc_msg_get_tensor_req {
@@ -421,6 +488,48 @@ struct rpc_reader {
     bool empty() const { return left == 0; }
 };
 
+// fork extension: cheap identity of a model file that may be tens of GB on a network share, computed by
+// both the client and the RPC server before the server loads tensor data from its own copy. FNV-1a over
+// the file size, the first head_size bytes (GGUF header + metadata + tensor infos) and RPC_FILE_ID_N_BLOCKS
+// blocks of RPC_FILE_ID_BLOCK_SIZE bytes at offsets spread evenly over the file, derived only from its size.
+// Reads head_size + 4 MiB at most; a difference outside the hashed ranges is not detected.
+static constexpr uint64_t RPC_FILE_ID_BLOCK_SIZE = 64*1024;
+static constexpr uint64_t RPC_FILE_ID_N_BLOCKS   = 64;
+static constexpr uint64_t RPC_FILE_ID_MAX_HEAD   = 256*1024*1024;
+
+static bool rpc_file_digest(std::istream & f, uint64_t file_size, uint64_t head_size, uint64_t & digest) {
+    if (head_size > file_size || head_size > RPC_FILE_ID_MAX_HEAD) {
+        return false;
+    }
+    uint64_t hash = fnv_hash((const uint8_t *) &file_size, sizeof(file_size));
+    hash = fnv_hash((const uint8_t *) &head_size, sizeof(head_size), hash);
+    std::vector<uint8_t> buf(RPC_FILE_ID_BLOCK_SIZE);
+    auto hash_range = [&](uint64_t offset, uint64_t size) {
+        f.clear();
+        f.seekg((std::streamoff) offset, std::ios::beg);
+        while (size > 0) {
+            const size_t n = (size_t) std::min<uint64_t>(size, buf.size());
+            if (!f.read((char *) buf.data(), (std::streamsize) n)) {
+                return false;
+            }
+            hash = fnv_hash(buf.data(), n, hash);
+            size -= n;
+        }
+        return true;
+    };
+    if (!hash_range(0, head_size)) {
+        return false;
+    }
+    const uint64_t block = std::min(file_size, RPC_FILE_ID_BLOCK_SIZE);
+    for (uint64_t i = 0; i < RPC_FILE_ID_N_BLOCKS; i++) {
+        if (!hash_range((file_size - block) * i / (RPC_FILE_ID_N_BLOCKS - 1), block)) {
+            return false;
+        }
+    }
+    digest = hash;
+    return true;
+}
+
 static bool send_msg(socket_ptr sock, const void * msg, size_t msg_size) {
     if (!sock->send_data(&msg_size, sizeof(msg_size))) {
         return false;
@@ -615,6 +724,11 @@ public:
 
     void send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, const void * payload, size_t payload_size, void * output, size_t output_size);
     void send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output = nullptr, size_t output_size = 0);
+    // fork extension: like send() without payload, but aborts with a clear error when the server has not answered
+    // `timeout` after the command went out (time queued behind other commands does not count). There is no
+    // fallback: the connection is out of sync once a response is missing, so the load cannot continue
+    void send_timeout(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size,
+                      std::chrono::seconds timeout);
 
     // sends the request of `cmd` and waits for the response, if the command has one
     template <rpc_cmd cmd>
@@ -659,6 +773,18 @@ public:
     void work();
 
     bool get_send_tensor_hash() const { return flags & RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH; }
+    bool get_set_tensor_file() const { return flags & RPC_DISPATCHER_FLAGS_SET_TENSOR_FILE; }
+    bool get_file_load_totals() const {
+        return (flags & RPC_DISPATCHER_FLAGS_SET_TENSOR_FILE) && (flags & RPC_DISPATCHER_FLAGS_FILE_LOAD_TOTALS);
+    }
+
+    // set after the first refused SET_TENSOR_FILE, so the remaining tensors go straight to the normal upload
+    std::atomic_bool set_tensor_file_disabled{false};
+    // FILE_IDENTITY verdict per client file path, see rpc_file_identity_check
+    std::mutex file_identity_mutex;
+    std::unordered_map<std::string, ggml_rpc_file_load_status> file_identity;
+
+    std::string endpoint;
 
     ~rpc_dispatcher();
 
@@ -672,6 +798,7 @@ private:
         const void                  * payload      = nullptr;
         size_t                        payload_size = 0;
         std::promise<void>            completion;
+        std::atomic<int64_t>          sent_at_ns{0}; // steady_clock time the command went out, 0 while queued
     };
     using rpc_msg_ptr   = std::shared_ptr<rpc_msg>;
     using rpc_msg_queue = message_queue<rpc_msg_ptr>;
@@ -711,6 +838,28 @@ void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, s
     GGML_ASSERT(queue.push(msg));
     auto future = msg->completion.get_future();
     future.wait();
+}
+
+void rpc_dispatcher::send_timeout(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size,
+                                  std::chrono::seconds timeout) {
+    auto msg = std::make_shared<rpc_msg>();
+    msg->cmd = cmd;
+    msg->input = std::move(input);
+    msg->input_size = input_size;
+    msg->output = output;
+    msg->output_size = output_size;
+    GGML_ASSERT(queue.push(msg));
+    auto future = msg->completion.get_future();
+    while (future.wait_for(std::chrono::milliseconds(250)) != std::future_status::ready) {
+        const int64_t sent_at_ns = msg->sent_at_ns.load();
+        const int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch() / std::chrono::nanoseconds(1);
+        if (sent_at_ns != 0 && now_ns - sent_at_ns > std::chrono::nanoseconds(timeout).count()) {
+            GGML_ABORT("rpc_file_load_timeout: endpoint=%s command=%s timeout_s=%lld -- the RPC server did not answer within the timeout "
+                       "(stalled read of its model file?), aborting the load; "
+                       "raise GGML_RPC_FILE_LOAD_TIMEOUT or start the client with LLAMA_RPC_FILE_LOAD=0",
+                       endpoint.c_str(), rpc_cmd_name(cmd), (long long) timeout.count());
+        }
+    }
 }
 
 void rpc_dispatcher::send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size) {
@@ -792,6 +941,7 @@ bool rpc_dispatcher::start(const std::string & endpoint) {
         return false;
     }
     LOG_DBG("[%s] connected to %s\n", __func__, endpoint.c_str());
+    this->endpoint = endpoint;
     running = true;
     thread = std::thread(rpc_dispatcher_trampoline, this);
     return true;
@@ -817,6 +967,7 @@ void rpc_dispatcher::work() {
                      rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
             const bool trace = rpc_log_debug_level() >= 3;
             const auto t0 = std::chrono::steady_clock::now();
+            msg_ptr->sent_at_ns = t0.time_since_epoch() / std::chrono::nanoseconds(1);
             if (msg_ptr->output) {
                 bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
                 RPC_STATUS_ASSERT(status);
@@ -1085,6 +1236,232 @@ static ggml_backend_buffer_i ggml_backend_rpc_buffer_interface = {
 static const char * ggml_backend_rpc_buffer_type_name(ggml_backend_buffer_type_t buft) {
     ggml_backend_rpc_buffer_type_context * buft_ctx = (ggml_backend_rpc_buffer_type_context *)buft->context;
     return buft_ctx->name.c_str();
+}
+
+// fork extension: time the server gets to answer FILE_IDENTITY / SET_TENSOR_FILE of `size` bytes before the
+// client gives up: GGML_RPC_FILE_LOAD_TIMEOUT seconds (default 60) plus 1 s per 8 MiB to read
+static std::chrono::seconds rpc_file_load_timeout(uint64_t size) {
+    static const long long base = [] {
+        const char * env = std::getenv("GGML_RPC_FILE_LOAD_TIMEOUT");
+        const long long v = env ? std::atoll(env) : 0;
+        return v > 0 ? v : 60;
+    }();
+    return std::chrono::seconds(base + (long long) (size / (8*1024*1024)));
+}
+
+// Text safe for the log: client-supplied strings (paths, tensor names) are printed with every byte that is not
+// printable ASCII replaced by '?', and at most max_len bytes of them, so a log never gets binary data from the wire.
+static std::string rpc_log_safe(const char * s, size_t max_len) {
+    std::string out;
+    for (size_t i = 0; i < max_len && s[i] != '\0'; i++) {
+        const unsigned char c = (unsigned char) s[i];
+        out.push_back(c >= 0x20 && c <= 0x7e ? (char) c : '?');
+    }
+    return out;
+}
+
+static std::string rpc_log_safe(const std::string & s) {
+    return rpc_log_safe(s.c_str(), s.size());
+}
+
+// Order-independent digest of the bytes SET_TENSOR_FILE hands to the backend (GGML_RPC_FILE_LOAD_DIGEST=1).
+// Per request (one file range): 64-bit FNV-1a style hash over the file offset, the size and the bytes (8 bytes at a
+// time, little endian, a short tail bytewise; every step is a bijection of the state, so one changed byte always
+// changes the result). The per-request values are added modulo 2^64 into the load digest, so the order in which
+// tensors arrive does not matter.
+static constexpr uint64_t RPC_DIGEST_BASIS = 0xcbf29ce484222325ULL;
+static constexpr uint64_t RPC_DIGEST_PRIME = 0x100000001b3ULL;
+
+static inline uint64_t rpc_digest_word(uint64_t h, uint64_t w) {
+    return (h ^ w) * RPC_DIGEST_PRIME;
+}
+
+// data of one chunk; only the last chunk of a range can have a tail (chunks are a multiple of 8 bytes)
+static uint64_t rpc_digest_bytes(uint64_t h, const char * p, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        h = rpc_digest_word(h, w);
+    }
+    for (; i < n; i++) {
+        h = (h ^ (uint8_t) p[i]) * RPC_DIGEST_PRIME;
+    }
+    return h;
+}
+
+// request header followed by the path bytes, as FILE_IDENTITY and SET_TENSOR_FILE expect
+template <typename T>
+static std::shared_ptr<uint8_t> rpc_pack_path_msg(const T & hdr, const char * path, size_t path_len, size_t & input_size) {
+    input_size = sizeof(hdr) + path_len;
+    uint8_t * input = new uint8_t[input_size];
+    memcpy(input, &hdr, sizeof(hdr));
+    memcpy(input + sizeof(hdr), path, path_len);
+    return std::shared_ptr<uint8_t>(input, std::default_delete<uint8_t[]>());
+}
+
+static const char * rpc_file_load_status_name(ggml_rpc_file_load_status s) {
+    switch (s) {
+        case GGML_RPC_FILE_LOAD_OK:                return "ok";
+        case GGML_RPC_FILE_LOAD_NO_CAPABILITY:     return "no_capability";
+        case GGML_RPC_FILE_LOAD_REFUSED:           return "refused";
+        case GGML_RPC_FILE_LOAD_IDENTITY_MISMATCH: return "identity_mismatch";
+    }
+    return "unknown";
+}
+
+// fork extension: before the server loads anything from its own copy of `path`, compare size + rpc_file_digest
+// of both copies (FILE_IDENTITY). The verdict is cached per server and path; what happens on a mismatch is up to
+// the caller (llama: upload the tensors of that file over the socket, or fail the load with LLAMA_RPC_FILE_LOAD=required).
+// totals (n_tensors, n_bytes) are announced in the same message to servers that advertise FILE_LOAD_TOTALS;
+// totals == nullptr (the lazy check from set_tensor_from_file) sends the plain request.
+static ggml_rpc_file_load_status rpc_file_identity_check(rpc_dispatcher & dispatcher, const char * path, size_t path_len,
+                                                         uint64_t file_size, const rpc_msg_file_identity_ext * totals) {
+    std::lock_guard<std::mutex> lock(dispatcher.file_identity_mutex);
+    auto it = dispatcher.file_identity.find(path);
+    if (it != dispatcher.file_identity.end()) {
+        return it->second;
+    }
+    ggml_rpc_file_load_status status = GGML_RPC_FILE_LOAD_REFUSED;
+    rpc_msg_file_identity_req hdr = {};
+    hdr.file_size = file_size;
+    hdr.path_len  = (uint32_t) path_len;
+    {
+        gguf_init_params params = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+        gguf_context * gctx = gguf_init_from_file(path, params);
+        if (gctx) {
+            hdr.head_size = gguf_get_data_offset(gctx);
+            gguf_free(gctx);
+        }
+    }
+    std::ifstream f(path, std::ios::binary);
+    uint64_t digest = 0;
+    if (hdr.head_size == 0 || !f.is_open() || !rpc_file_digest(f, file_size, hdr.head_size, digest)) {
+        LOG_WARN("[%s] %s: cannot fingerprint local file '%s'; this server will not load it from its own copy\n",
+                 __func__, dispatcher.endpoint.c_str(), path);
+    } else {
+        hdr.digest = digest;
+        const bool ext = totals != nullptr && dispatcher.get_file_load_totals();
+        size_t input_size;
+        std::shared_ptr<uint8_t> input;
+        if (ext) {
+            // plain request + path + totals trailer, see rpc_msg_file_identity_ext
+            auto plain = rpc_pack_path_msg(hdr, path, path_len, input_size);
+            uint8_t * buf = new uint8_t[input_size + sizeof(*totals)];
+            memcpy(buf, plain.get(), input_size);
+            memcpy(buf + input_size, totals, sizeof(*totals));
+            input_size += sizeof(*totals);
+            input = std::shared_ptr<uint8_t>(buf, std::default_delete<uint8_t[]>());
+        } else {
+            input = rpc_pack_path_msg(hdr, path, path_len, input_size);
+        }
+        rpc_msg_file_identity_rsp_ext response = {};
+        dispatcher.send_timeout(RPC_CMD_FILE_IDENTITY, input, input_size, &response,
+                                ext ? sizeof(rpc_msg_file_identity_rsp_ext) : sizeof(rpc_msg_file_identity_rsp),
+                                rpc_file_load_timeout(hdr.head_size + RPC_FILE_ID_N_BLOCKS*RPC_FILE_ID_BLOCK_SIZE));
+        const uint64_t server_digest = response.digest;
+        if (response.result && server_digest == digest) {
+            status = GGML_RPC_FILE_LOAD_OK;
+        } else if (ext) {
+            status = response.reason == RPC_FILE_IDENTITY_SIZE_MISMATCH || response.reason == RPC_FILE_IDENTITY_DIGEST_MISMATCH
+                   ? GGML_RPC_FILE_LOAD_IDENTITY_MISMATCH : GGML_RPC_FILE_LOAD_REFUSED;
+        } else {
+            // second-version server: no reason code; a digest means it found and read a same-size file with other content
+            status = server_digest != 0 ? GGML_RPC_FILE_LOAD_IDENTITY_MISMATCH : GGML_RPC_FILE_LOAD_REFUSED;
+        }
+        if (status == GGML_RPC_FILE_LOAD_OK) {
+            if (ext) {
+                LOG_INFO("[%s] %s: its copy of '%s' matches (size %" PRIu64 ", digest %016" PRIx64 "), it loads the tensor data itself "
+                         "(announced %" PRIu64 " tensors, %" PRIu64 " bytes)\n", __func__, dispatcher.endpoint.c_str(), path, file_size,
+                         digest, totals->n_tensors, totals->n_bytes);
+            } else {
+                LOG_INFO("[%s] %s: its copy of '%s' matches (size %" PRIu64 ", digest %016" PRIx64 "), it loads the tensor data itself\n",
+                         __func__, dispatcher.endpoint.c_str(), path, file_size, digest);
+            }
+        } else {
+            LOG_WARN("[%s] %s: its copy of '%s' is missing, refused or different (reason=%s, digest %016" PRIx64 " here, %016" PRIx64 " there, "
+                     "0 = not found/refused, see the rpc-server log)\n",
+                     __func__, dispatcher.endpoint.c_str(), path, rpc_file_load_status_name(status), digest, server_digest);
+        }
+    }
+    dispatcher.file_identity[path] = status;
+    return status;
+}
+
+// fork extension: ask the server owning tensor->buffer to fill [offset, offset + size) of the tensor from
+// [file_offset, file_offset + size) of its own copy of `path`, instead of sending the bytes.
+// Returns false (and nothing is written) when the buffer is not an RPC buffer, the server did not
+// advertise the capability, its copy of the file is not identical (rpc_file_identity_check) or the server
+// refused/failed; the caller must then upload the data itself.
+bool ggml_backend_rpc_buffer_set_tensor_from_file(ggml_tensor * tensor, const char * path, uint64_t file_offset,
+                                                  uint64_t file_size, size_t offset, size_t size) {
+    if (tensor == nullptr || tensor->buffer == nullptr || !ggml_backend_buffer_is_rpc(tensor->buffer) ||
+        path == nullptr || path[0] == '\0') {
+        return false;
+    }
+    ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)tensor->buffer->context;
+    rpc_dispatcher & dispatcher = *ctx->dispatcher;
+    if (!dispatcher.get_set_tensor_file() || dispatcher.set_tensor_file_disabled.load()) {
+        return false;
+    }
+    const size_t path_len = strlen(path);
+    if (path_len > 4096 || rpc_file_identity_check(dispatcher, path, path_len, file_size, nullptr) != GGML_RPC_FILE_LOAD_OK) {
+        return false;
+    }
+    rpc_msg_set_tensor_file_req hdr = {};
+    hdr.tensor      = serialize_tensor(tensor);
+    hdr.offset      = offset;
+    hdr.size        = size;
+    hdr.file_offset = file_offset;
+    hdr.file_size   = file_size;
+    hdr.path_len    = (uint32_t) path_len;
+    size_t input_size;
+    auto input_ptr = rpc_pack_path_msg(hdr, path, path_len, input_size);
+
+    rpc_msg_set_tensor_file_rsp response = {};
+    dispatcher.send_timeout(RPC_CMD_SET_TENSOR_FILE, input_ptr, input_size, &response, sizeof(response), rpc_file_load_timeout(size));
+    LOG_DBG2("[%s] tensor: %s, file: %s @ %" PRIu64 ", size: %s -> %s\n", __func__, rpc_log_format_tensor(tensor).c_str(),
+             path, file_offset, rpc_log_format_size(size).c_str(), response.result ? "ok" : "refused");
+    if (!response.result) {
+        if (!dispatcher.set_tensor_file_disabled.exchange(true)) {
+            LOG_WARN("[%s] %s: RPC server refused to load '%s' from its local file (see the rpc-server log); "
+                     "no further file loads are asked of this server\n", __func__, dispatcher.endpoint.c_str(), path);
+        }
+        return false;
+    }
+    return true;
+}
+
+// fork extension: true if buft is an RPC buffer type whose server accepts RPC_CMD_SET_TENSOR_FILE
+bool ggml_backend_rpc_buft_supports_set_tensor_file(ggml_backend_buffer_type_t buft) {
+    if (buft == nullptr || buft->iface.get_name != ggml_backend_rpc_buffer_type_name) {
+        return false;
+    }
+    ggml_backend_rpc_buffer_type_context * buft_ctx = (ggml_backend_rpc_buffer_type_context *)buft->context;
+    auto dispatcher = get_dispatcher(buft_ctx->endpoint);
+    return dispatcher != nullptr && dispatcher->get_set_tensor_file();
+}
+
+const char * ggml_backend_rpc_buft_endpoint(ggml_backend_buffer_type_t buft) {
+    if (buft == nullptr || buft->iface.get_name != ggml_backend_rpc_buffer_type_name) {
+        return nullptr;
+    }
+    return ((ggml_backend_rpc_buffer_type_context *)buft->context)->endpoint.c_str();
+}
+
+ggml_rpc_file_load_status ggml_backend_rpc_buft_prepare_file_load(ggml_backend_buffer_type_t buft, const char * path,
+                                                                  uint64_t file_size, uint64_t n_tensors, uint64_t n_bytes) {
+    if (!ggml_backend_rpc_buft_supports_set_tensor_file(buft) || path == nullptr || path[0] == '\0') {
+        return GGML_RPC_FILE_LOAD_NO_CAPABILITY;
+    }
+    ggml_backend_rpc_buffer_type_context * buft_ctx = (ggml_backend_rpc_buffer_type_context *)buft->context;
+    auto dispatcher = get_dispatcher(buft_ctx->endpoint);
+    const size_t path_len = strlen(path);
+    if (path_len > 4096) {
+        return GGML_RPC_FILE_LOAD_REFUSED;
+    }
+    const rpc_msg_file_identity_ext totals = { n_tensors, n_bytes };
+    return rpc_file_identity_check(*dispatcher, path, path_len, file_size, &totals);
 }
 
 static ggml_backend_buffer_t ggml_backend_rpc_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
@@ -1557,8 +1934,10 @@ static bool rpc_check_node(const ggml_tensor * node) {
 
 class rpc_server {
 public:
-    rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir)
-        : backends(std::move(all_backends)), cache_dir(cache_dir) {
+    rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir, const fs::path & model_dir = {})
+        : backends(std::move(all_backends)), cache_dir(cache_dir), model_dir(model_dir) {
+        const char * dg = getenv("GGML_RPC_FILE_LOAD_DIGEST");
+        file_load_digest = dg != nullptr && dg[0] == '1';
         stored_graphs.resize(backends.size());
         comm_states.resize(backends.size());
         ggml_init_params params {
@@ -1582,6 +1961,10 @@ public:
     bool set_tensor(socket_ptr sock, uint64_t input_size);
     bool set_tensor_2d(const std::vector<uint8_t> & input);
     bool set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rpc_msg_set_tensor_hash_rsp & response);
+    bool set_tensor_file(const std::vector<uint8_t> & input, rpc_msg_set_tensor_file_rsp & response);
+    // response_size: sizeof(rpc_msg_file_identity_rsp) for the plain request, sizeof(rpc_msg_file_identity_rsp_ext) for the extended one
+    bool file_identity(const std::vector<uint8_t> & input, rpc_msg_file_identity_rsp_ext & response, size_t & response_size);
+    void file_load_log(bool done);
     bool get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response);
     bool get_tensor_2d(const rpc_msg_tensor_2d_req & request, std::vector<uint8_t> & response);
     bool copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_copy_tensor_rsp & response);
@@ -1642,6 +2025,27 @@ private:
 
     std::vector<ggml_backend_t> backends;
     const char * cache_dir;
+    // canonical allow-listed directory for SET_TENSOR_FILE; empty = feature disabled
+    fs::path model_dir;
+    // files that passed FILE_IDENTITY, keyed by the canonical path, kept open for the connection;
+    // SET_TENSOR_FILE only reads from these, through the same stream the identity was computed on
+    std::unordered_map<std::string, std::unique_ptr<std::ifstream>> tensor_files;
+    // bytes loaded by SET_TENSOR_FILE since the last "file_load done" line (file_load_log)
+    struct file_load_stats {
+        uint64_t bytes        = 0;
+        uint64_t tensors      = 0;
+        uint64_t bytes_logged = 0;
+        // GGML_RPC_FILE_LOAD_DIGEST=1: sum of the per-request digests of the bytes handed to the backend
+        uint64_t digest       = 0;
+        // sums of the totals announced with extended FILE_IDENTITY requests that passed; logged only if has_total
+        bool     has_total     = false;
+        uint64_t total_bytes   = 0;
+        uint64_t total_tensors = 0;
+        std::chrono::steady_clock::time_point t_start;
+        std::chrono::steady_clock::time_point t_logged;
+    } file_load;
+    // GGML_RPC_FILE_LOAD_DIGEST=1 in the server environment: "[file_load] done" gets a digest= field
+    bool file_load_digest = false;
     std::unordered_set<ggml_backend_buffer_t> buffers;
     // computed graphs cached per backend, keyed by uid
     std::vector<std::unordered_map<uint64_t, stored_graph>> stored_graphs;
@@ -1656,6 +2060,9 @@ void rpc_server::hello(rpc_msg_hello_rsp & response) {
     response.minor = RPC_PROTO_MINOR_VERSION;
     response.patch = RPC_PROTO_PATCH_VERSION;
     response.flags = cache_dir ? RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH : 0;
+    if (!model_dir.empty()) {
+        response.flags |= RPC_DISPATCHER_FLAGS_SET_TENSOR_FILE | RPC_DISPATCHER_FLAGS_FILE_LOAD_TOTALS;
+    }
     LOG_DBG("[%s] version: %d.%d.%d\n", __func__, response.major, response.minor, response.patch);
 }
 
@@ -1983,6 +2390,288 @@ bool rpc_server::set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rp
     return true;
 }
 
+// true if `p` (canonical) is `dir` (canonical) or below it, compared component by component
+static bool rpc_path_is_within(const fs::path & dir, const fs::path & p) {
+    auto it_d = dir.begin();
+    auto it_p = p.begin();
+    for (; it_d != dir.end(); ++it_d, ++it_p) {
+        if (it_d->empty()) {
+            continue; // trailing separator
+        }
+        if (it_p == p.end() || *it_d != *it_p) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Resolve a client-supplied path to a canonical regular file inside model_dir. The path only names the file,
+// it is never opened as given: its trailing components are looked up below model_dir, longest first
+// (/a/b/x.gguf -> DIR/a/b/x.gguf, DIR/b/x.gguf, DIR/x.gguf), which covers a client that mounts the same export
+// somewhere else. A path that is empty, contains a NUL byte or an empty, "." or ".." component is refused as a
+// whole. Symlinks are resolved before the containment check, so a link pointing outside model_dir is refused.
+static bool rpc_resolve_model_file(const fs::path & model_dir, const std::string & req, fs::path & out) {
+    if (req.empty() || req.find('\0') != std::string::npos) {
+        return false;
+    }
+    std::vector<fs::path> parts;
+    for (const auto & part : fs::path(req).relative_path()) {
+        if (part.empty() || part == "." || part == "..") {
+            return false;
+        }
+        parts.push_back(part);
+    }
+    for (size_t first = 0; first < parts.size(); first++) {
+        fs::path cand = model_dir;
+        for (size_t i = first; i < parts.size(); i++) {
+            cand /= parts[i];
+        }
+        std::error_code ec;
+        fs::path c = fs::canonical(cand, ec);
+        if (ec || !rpc_path_is_within(model_dir, c) || !fs::is_regular_file(c, ec) || ec) {
+            continue;
+        }
+        out = c;
+        return true;
+    }
+    return false;
+}
+
+// FILE_IDENTITY / SET_TENSOR_FILE request: header T followed by path_len bytes of path; false if malformed
+template <typename T>
+static bool rpc_parse_path_msg(const std::vector<uint8_t> & input, T & request, std::string & path) {
+    if (input.size() < sizeof(T)) {
+        return false;
+    }
+    memcpy(&request, input.data(), sizeof(T));
+    if (request.path_len > 4096 || input.size() != sizeof(T) + request.path_len) {
+        return false;
+    }
+    path.assign((const char *) input.data() + sizeof(T), request.path_len);
+    return true;
+}
+
+bool rpc_server::file_identity(const std::vector<uint8_t> & input, rpc_msg_file_identity_rsp_ext & response, size_t & response_size) {
+    // malformed messages close the connection (return false), refusals only answer result = 0
+    response = {};
+    response.reason = RPC_FILE_IDENTITY_REFUSED;
+    response_size = sizeof(rpc_msg_file_identity_rsp);
+    rpc_msg_file_identity_req request;
+    std::string req_path;
+    // plain form: header + path; extended form: header + path + rpc_msg_file_identity_ext (told apart by the length)
+    rpc_msg_file_identity_ext totals = {};
+    if (input.size() < sizeof(request)) {
+        return false;
+    }
+    memcpy(&request, input.data(), sizeof(request));
+    const bool has_totals = request.path_len <= 4096 && input.size() == sizeof(request) + request.path_len + sizeof(totals);
+    if (has_totals) {
+        memcpy(&totals, input.data() + sizeof(request) + request.path_len, sizeof(totals));
+    }
+    const std::vector<uint8_t> plain(input.begin(), input.end() - (has_totals ? sizeof(totals) : 0));
+    if (!rpc_parse_path_msg(plain, request, req_path)) {
+        return false;
+    }
+    if (has_totals) {
+        response_size = sizeof(rpc_msg_file_identity_rsp_ext);
+    }
+    if (model_dir.empty()) {
+        LOG_ERROR("[%s] refused '%s': rpc-server was started without --model-dir\n", __func__, rpc_log_safe(req_path).c_str());
+        return true;
+    }
+    fs::path file_path;
+    if (!rpc_resolve_model_file(model_dir, req_path, file_path)) {
+        LOG_ERROR("[%s] refused '%s': not an existing regular file inside --model-dir '%s'\n",
+                  __func__, rpc_log_safe(req_path).c_str(), model_dir.string().c_str());
+        return true;
+    }
+    const std::string key = file_path.string();
+    std::error_code ec;
+    const uint64_t file_size = fs::file_size(file_path, ec);
+    if (ec || file_size != request.file_size) {
+        LOG_ERROR("[%s] refused '%s': local file size %" PRIu64 " != client file size %" PRIu64 " (different file?)\n",
+                  __func__, key.c_str(), ec ? 0 : file_size, (uint64_t) request.file_size);
+        if (!ec) {
+            response.reason = RPC_FILE_IDENTITY_SIZE_MISMATCH;
+        }
+        return true;
+    }
+    auto ifs = std::make_unique<std::ifstream>(file_path, std::ios::binary);
+    uint64_t digest = 0;
+    if (!ifs->is_open() || !rpc_file_digest(*ifs, file_size, request.head_size, digest)) {
+        LOG_ERROR("[%s] refused '%s': read failed or bad head size %" PRIu64 "\n", __func__, key.c_str(), (uint64_t) request.head_size);
+        return true;
+    }
+    response.digest = digest;
+    if (digest != request.digest) {
+        LOG_ERROR("[%s] refused '%s': same size but different content (digest %016" PRIx64 " here, %016" PRIx64 " on the client)\n",
+                  __func__, key.c_str(), digest, (uint64_t) request.digest);
+        response.reason = RPC_FILE_IDENTITY_DIGEST_MISMATCH;
+        tensor_files.erase(key);
+        return true;
+    }
+    if (has_totals) {
+        LOG_INFO("[%s] loading tensor data from local file '%s' (client path '%s', digest %016" PRIx64 "), client announced "
+                 "%" PRIu64 " tensors, %" PRIu64 " bytes\n", __func__, key.c_str(), rpc_log_safe(req_path).c_str(), digest,
+                 (uint64_t) totals.n_tensors, (uint64_t) totals.n_bytes);
+        file_load.has_total      = true;
+        file_load.total_bytes   += totals.n_bytes;
+        file_load.total_tensors += totals.n_tensors;
+    } else {
+        LOG_INFO("[%s] loading tensor data from local file '%s' (client path '%s', digest %016" PRIx64 ")\n",
+                 __func__, key.c_str(), rpc_log_safe(req_path).c_str(), digest);
+    }
+    tensor_files[key] = std::move(ifs);
+    response.result = 1;
+    response.reason = RPC_FILE_IDENTITY_OK;
+    return true;
+}
+
+// "[file_load] progress|done bytes=N [total=M] tensors=N [tensors_total=K] elapsed_ms=N" lines for log scrapers:
+// progress at most every 64 MiB or 250 ms while SET_TENSOR_FILE reads, done on the first graph computation after
+// loading or when the client disconnects. The total fields are the sums the client announced in extended
+// FILE_IDENTITY requests; they are left out when nothing was announced (older clients).
+void rpc_server::file_load_log(bool done) {
+    if (file_load.bytes == 0) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!done && file_load.bytes - file_load.bytes_logged < 64*1024*1024 && now - file_load.t_logged < std::chrono::milliseconds(250)) {
+        return;
+    }
+    const long long elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - file_load.t_start).count();
+    char digest_field[40] = "";
+    if (done && file_load_digest) {
+        snprintf(digest_field, sizeof(digest_field), " digest=%016" PRIx64, file_load.digest);
+    }
+    if (file_load.has_total) {
+        LOG_INFO("[file_load] %s bytes=%" PRIu64 " total=%" PRIu64 " tensors=%" PRIu64 " tensors_total=%" PRIu64 " elapsed_ms=%lld%s\n",
+                 done ? "done" : "progress", file_load.bytes, file_load.total_bytes, file_load.tensors, file_load.total_tensors, elapsed_ms, digest_field);
+    } else {
+        LOG_INFO("[file_load] %s bytes=%" PRIu64 " tensors=%" PRIu64 " elapsed_ms=%lld%s\n",
+                 done ? "done" : "progress", file_load.bytes, file_load.tensors, elapsed_ms, digest_field);
+    }
+    if (done) {
+        file_load = file_load_stats();
+    } else {
+        file_load.bytes_logged = file_load.bytes;
+        file_load.t_logged     = now;
+    }
+}
+
+bool rpc_server::set_tensor_file(const std::vector<uint8_t> & input, rpc_msg_set_tensor_file_rsp & response) {
+    // malformed messages close the connection (return false), refusals only answer result = 0
+    response.result = 0;
+    rpc_msg_set_tensor_file_req request;
+    std::string req_path;
+    if (!rpc_parse_path_msg(input, request, req_path)) {
+        return false;
+    }
+
+    if (model_dir.empty()) {
+        LOG_ERROR("[%s] refused '%s': rpc-server was started without --model-dir\n", __func__, rpc_log_safe(req_path).c_str());
+        return true;
+    }
+
+    sync_all_backends();
+    struct ggml_init_params params {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_ptr { ggml_init(params) };
+    GGML_ASSERT(ctx_ptr != nullptr);
+    ggml_context * ctx = ctx_ptr.get();
+    ggml_tensor * tensor = deserialize_tensor(ctx, &request.tensor);
+    if (tensor == nullptr || tensor->buffer == nullptr) {
+        LOG_ERROR("[%s] error deserializing tensor\n", __func__);
+        return false;
+    }
+
+    // sanitize the destination region, same rule as set_tensor
+    {
+        const uint64_t p0 = (uint64_t) ggml_backend_buffer_get_base(tensor->buffer);
+        const uint64_t p1 = p0 + ggml_backend_buffer_get_size(tensor->buffer);
+        const uint64_t d  = request.tensor.data;
+        if (request.offset > UINT64_MAX - d || d + request.offset < p0 || d + request.offset >= p1 ||
+            request.size > p1 - d - request.offset) {
+            LOG_ERROR("[%s] tensor data region (data=0x%" PRIx64 ", offset=%" PRIu64 ", size=%" PRIu64 ") out of buffer bounds [0x%" PRIx64 ", 0x%" PRIx64 ")\n",
+                      __func__, d, request.offset, request.size, p0, p1);
+            return false;
+        }
+    }
+
+    fs::path file_path;
+    if (!rpc_resolve_model_file(model_dir, req_path, file_path)) {
+        LOG_ERROR("[%s] refused '%s': not an existing regular file inside --model-dir '%s'\n",
+                  __func__, rpc_log_safe(req_path).c_str(), model_dir.string().c_str());
+        return true;
+    }
+    std::error_code ec;
+    const uint64_t file_size = fs::file_size(file_path, ec);
+    if (ec || file_size != request.file_size) {
+        LOG_ERROR("[%s] refused '%s': local file size %" PRIu64 " != client file size %" PRIu64 " (different file?)\n",
+                  __func__, file_path.string().c_str(), ec ? 0 : file_size, request.file_size);
+        return true;
+    }
+    if (request.file_offset > file_size || request.size > file_size - request.file_offset) {
+        LOG_ERROR("[%s] refused '%s': range [%" PRIu64 ", +%" PRIu64 ") beyond end of file (%" PRIu64 ")\n",
+                  __func__, file_path.string().c_str(), request.file_offset, request.size, file_size);
+        return true;
+    }
+
+    const std::string key = file_path.string();
+    auto it = tensor_files.find(key);
+    if (it == tensor_files.end()) {
+        LOG_ERROR("[%s] refused '%s': not verified with FILE_IDENTITY on this connection\n", __func__, key.c_str());
+        return true;
+    }
+    std::ifstream & ifs = *it->second;
+
+    LOG_DBG2("[%s] tensor: %s, offset: %" PRIu64 ", size: %s, file: %s @ %" PRIu64 "\n", __func__,
+             rpc_log_format_tensor(tensor).c_str(), request.offset, rpc_log_format_size(request.size).c_str(),
+             key.c_str(), request.file_offset);
+
+    if (file_load.bytes == 0) {
+        file_load.t_start = file_load.t_logged = std::chrono::steady_clock::now();
+    }
+    const bool is_host = ggml_backend_buffer_is_host(tensor->buffer);
+    const size_t chunk_size = 16*1024*1024;
+    if (!is_host && set_tensor_buf.size() < std::min<uint64_t>(request.size, chunk_size)) {
+        set_tensor_buf.resize(std::min<uint64_t>(request.size, chunk_size));
+    }
+    ifs.clear();
+    ifs.seekg((std::streamoff) request.file_offset, std::ios::beg);
+    uint64_t range_digest = rpc_digest_word(rpc_digest_word(RPC_DIGEST_BASIS, request.file_offset), request.size);
+    for (uint64_t done = 0; done < request.size; ) {
+        const size_t n = (size_t) std::min<uint64_t>(request.size - done, chunk_size);
+        // host buffers (CPU backend) are read into directly, others are staged through set_tensor_buf
+        char * dst = is_host ? (char *) tensor->data + request.offset + done : (char *) set_tensor_buf.data();
+        ifs.read(dst, (std::streamsize) n);
+        if (!ifs || (size_t) ifs.gcount() != n) {
+            // the region may now be partially written; the client re-sends the whole region on fallback
+            LOG_ERROR("[%s] read of '%s' failed at offset %" PRIu64 " (got %zu of %zu bytes)\n", __func__, key.c_str(),
+                      request.file_offset + done, (size_t) ifs.gcount(), n);
+            tensor_files.erase(it);
+            return true;
+        }
+        if (file_load_digest) {
+            // exactly the bytes the backend gets: the destination for host buffers, the staging buffer otherwise
+            range_digest = rpc_digest_bytes(range_digest, dst, n);
+        }
+        if (!is_host) {
+            ggml_backend_tensor_set(tensor, dst, request.offset + done, n);
+        }
+        done += n;
+        file_load.bytes += n;
+        file_load_log(false);
+    }
+    file_load.tensors++;
+    file_load.digest += range_digest;
+    response.result = 1;
+    return true;
+}
+
 bool rpc_server::init_tensor(const rpc_msg_init_tensor_req & request) {
     sync_all_backends();
     ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
@@ -2060,6 +2749,7 @@ bool rpc_server::copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_co
 }
 
 bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
+    file_load_log(true);
     // | rpc_msg_graph_compute_req | nodes (n_nodes * uint64_t) | n_tensors (uint32_t) | tensors (n_tensors * rpc_tensor) |
     rpc_reader reader(input);
     rpc_msg_graph_compute_req request;
@@ -2549,6 +3239,7 @@ bool rpc_server::get_device_memory(const rpc_msg_get_device_memory_req & request
 }
 
 rpc_server::~rpc_server() {
+    file_load_log(true);
     // Wait for outstanding work. Destroying a communicator while its kernels are still running
     // is unsafe.
     sync_all_backends();
@@ -2589,8 +3280,8 @@ static bool rpc_serve(const socket_ptr & sock, rpc_server & server, handler_t ha
 }
 
 static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const char * cache_dir,
-                             socket_ptr sock) {
-    rpc_server server(backends, cache_dir);
+                             const fs::path & model_dir, socket_ptr sock) {
+    rpc_server server(backends, cache_dir, model_dir);
     uint8_t cmd;
     if (!sock->recv_data(&cmd, 1)) {
         return;
@@ -2653,6 +3344,18 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                     ok = sock->recv_data(&input_size, sizeof(input_size)) && server.set_tensor(sock, input_size);
                     break;
                 }
+                case RPC_CMD_SET_TENSOR_FILE: {
+                    rpc_msg_set_tensor_file_rsp response;
+                    ok = recv_msg(sock, input) && server.set_tensor_file(input, response) && send_msg(sock, &response, sizeof(response));
+                    break;
+                }
+                case RPC_CMD_FILE_IDENTITY: {
+                    // the plain response is the first sizeof(rpc_msg_file_identity_rsp) bytes of the extended one
+                    rpc_msg_file_identity_rsp_ext response;
+                    size_t response_size = 0;
+                    ok = recv_msg(sock, input) && server.file_identity(input, response, response_size) && send_msg(sock, &response, response_size);
+                    break;
+                }
                 case RPC_CMD_SET_TENSOR_2D:     ok = recv_msg(sock, input) && server.set_tensor_2d(input); break;
                 case RPC_CMD_GRAPH_COMPUTE:     ok = recv_msg(sock, input) && server.graph_compute(input); break;
                 case RPC_CMD_ALLOC_BUFFER:      ok = rpc_serve<RPC_CMD_ALLOC_BUFFER>     (sock, server, &rpc_server::alloc_buffer);      break;
@@ -2691,9 +3394,23 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
 
 void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir,
                                    size_t n_threads, size_t n_devices, ggml_backend_dev_t * devices) {
+    ggml_backend_rpc_start_server_ext(endpoint, cache_dir, nullptr, n_threads, n_devices, devices);
+}
+
+void ggml_backend_rpc_start_server_ext(const char * endpoint, const char * cache_dir, const char * model_dir,
+                                       size_t n_threads, size_t n_devices, ggml_backend_dev_t * devices) {
     if (n_devices == 0 || devices == nullptr) {
         LOG_ERROR("Invalid arguments to ggml_backend_rpc_start_server\n");
         return;
+    }
+    fs::path model_dir_path;
+    if (model_dir != nullptr && model_dir[0] != '\0') {
+        std::error_code ec;
+        model_dir_path = fs::canonical(model_dir, ec);
+        if (ec || !fs::is_directory(model_dir_path, ec)) {
+            LOG_ERROR("Invalid --model-dir '%s': not an existing directory\n", model_dir);
+            return;
+        }
     }
     std::vector<ggml_backend_t> backends;
     LOG_INFO("Starting RPC server v%d.%d.%d\n",
@@ -2702,6 +3419,7 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
         RPC_PROTO_PATCH_VERSION);
     LOG_INFO("  endpoint       : %s\n", endpoint);
     LOG_INFO("  local cache    : %s\n", cache_dir ? cache_dir : "n/a");
+    LOG_INFO("  model dir      : %s\n", model_dir_path.empty() ? "n/a" : model_dir_path.string().c_str());
     LOG_INFO("Devices:\n");
     for (size_t i = 0; i < n_devices; i++) {
         auto dev = devices[i];
@@ -2751,7 +3469,7 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
             return;
         }
         LOG_INFO("Accepted client connection\n");
-        rpc_serve_client(backends, cache_dir, client_socket);
+        rpc_serve_client(backends, cache_dir, model_dir_path, client_socket);
         LOG_INFO("Client connection closed\n");
     }
     rpc_transport_shutdown();
@@ -3036,6 +3754,21 @@ static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (std::strcmp(name, "ggml_backend_rpc_start_server") == 0) {
         return (void *)ggml_backend_rpc_start_server;
+    }
+    if (std::strcmp(name, "ggml_backend_rpc_start_server_ext") == 0) {
+        return (void *)ggml_backend_rpc_start_server_ext;
+    }
+    if (std::strcmp(name, "ggml_backend_rpc_buffer_set_tensor_from_file") == 0) {
+        return (void *)ggml_backend_rpc_buffer_set_tensor_from_file;
+    }
+    if (std::strcmp(name, "ggml_backend_rpc_buft_supports_set_tensor_file") == 0) {
+        return (void *)ggml_backend_rpc_buft_supports_set_tensor_file;
+    }
+    if (std::strcmp(name, "ggml_backend_rpc_buft_endpoint") == 0) {
+        return (void *)ggml_backend_rpc_buft_endpoint;
+    }
+    if (std::strcmp(name, "ggml_backend_rpc_buft_prepare_file_load") == 0) {
+        return (void *)ggml_backend_rpc_buft_prepare_file_load;
     }
     if (std::strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_rpc_comm_init;
