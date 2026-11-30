@@ -1850,6 +1850,34 @@ bool llama_model_loader::load_all_data(
             ggml_backend_name(upload_backend));
     }
 
+    // with mmap the source data stays valid until the end of the load, so it can be uploaded asynchronously without pinned memory
+    // this lets a device such as an RPC server receive one tensor while the next one is read
+    std::unordered_map<ggml_backend_buffer_t, ggml_backend_ptr> mmap_upload_backends;
+    if (use_mmap && !check_tensors) {
+        for (auto * buf : bufs) {
+            if (ggml_backend_buffer_is_host(buf)) {
+                continue;
+            }
+            auto * buft = ggml_backend_buffer_get_type(buf);
+            auto * dev  = ggml_backend_buft_get_device(buft);
+            if (!dev || buft != ggml_backend_dev_buffer_type(dev)) {
+                continue;
+            }
+            ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(dev, &props);
+            if (!props.caps.async || !props.caps.events) {
+                continue;
+            }
+            ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+            if (!backend) {
+                continue;
+            }
+            LLAMA_LOG_DEBUG("%s: using async uploads from mmap for device %s, buffer type %s\n", __func__,
+                ggml_backend_dev_name(dev), ggml_backend_buft_name(buft));
+            mmap_upload_backends[buf].reset(backend);
+        }
+    }
+
     std::vector<ggml_tensor *> tensors;
     for (struct ggml_tensor * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
         tensors.push_back(cur);
@@ -1930,7 +1958,12 @@ bool llama_model_loader::load_all_data(
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
-                ggml_backend_tensor_set(cur, data, 0, n_size);
+                auto it = mmap_upload_backends.find(cur->buffer);
+                if (it != mmap_upload_backends.end()) {
+                    ggml_backend_tensor_set_async(it->second.get(), cur, data, 0, n_size);
+                } else {
+                    ggml_backend_tensor_set(cur, data, 0, n_size);
+                }
             }
         } else {
             const auto & file = files.at(weight->idx);
@@ -2045,6 +2078,10 @@ bool llama_model_loader::load_all_data(
     }
 
     // free temporary resources used for async uploads
+    for (auto & it : mmap_upload_backends) {
+        ggml_backend_synchronize(it.second.get());
+    }
+    mmap_upload_backends.clear();
     for (auto * event : events) {
         ggml_backend_event_synchronize(event);
         ggml_backend_event_free(event);
