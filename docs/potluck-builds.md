@@ -45,7 +45,7 @@ The platform folder has the layout Potluck serves from its programs folder
     the image `nvidia/cuda:13.3.1-runtime-ubuntu24.04` or a CUDA 13.3 toolkit
     install. Built on Ubuntu 24.04, so they need glibc 2.38 or newer. GPU code
     is compiled for compute capabilities 7.5, 8.6, 8.9 and 12.0 (RTX 20, RTX 30,
-    RTX 40 and RTX 50 series; 7.5 from `potluck-llama-v0.3.2`).
+    RTX 40 and RTX 50 series; 7.5 from `potluck-llama-v0.3.3`).
 - The manifest lists each platform's exact needs (`needs.glibc_min`,
   `needs.libraries`).
 
@@ -110,7 +110,7 @@ source commit is not an ancestor of the tag, or when anything outside
 `.github/`, `docs/` and `*.md` changed in between. Empty `SOURCE_COMMIT`
 again in the first commit that changes the source.
 
-`potluck-llama-v0.3.2` is such a release: the source of `potluck-llama-v0.3.0`
+`potluck-llama-v0.3.3` is such a release: the source of `potluck-llama-v0.3.0`
 (`81fc5e87f`), with CUDA programs also built for compute capability 7.5.
 
 A dry run builds and assembles without publishing: start the workflow by hand
