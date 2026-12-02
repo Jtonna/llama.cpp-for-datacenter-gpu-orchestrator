@@ -24,7 +24,9 @@ apt-get update -qq
 apt-get install -y -qq --no-install-recommends ca-certificates >/dev/null
 apt-get update -qq --snapshot "$snapshot"
 # shellcheck disable=SC2086
-apt-get install -y -qq --no-install-recommends $packages >/dev/null
+# --snapshot again: without it install resolves against the live lists from the
+# first update, where a pinned version that has since been superseded is gone.
+apt-get install -y -qq --no-install-recommends --snapshot "$snapshot" $packages >/dev/null
 
 git config --global --add safe.directory /src
 
