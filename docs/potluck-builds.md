@@ -44,8 +44,8 @@ The platform folder has the layout Potluck serves from its programs folder
     `libcublas.so.13`, `libcublasLt.so.13` and `libnccl.so.2`, as provided by
     the image `nvidia/cuda:13.3.1-runtime-ubuntu24.04` or a CUDA 13.3 toolkit
     install. Built on Ubuntu 24.04, so they need glibc 2.38 or newer. GPU code
-    is compiled for compute capabilities 8.6, 8.9 and 12.0 (RTX 30, RTX 40 and
-    RTX 50 series).
+    is compiled for compute capabilities 7.5, 8.6, 8.9 and 12.0 (RTX 20, RTX 30,
+    RTX 40 and RTX 50 series; 7.5 from `potluck-llama-v0.3.1`).
 - The manifest lists each platform's exact needs (`needs.glibc_min`,
   `needs.libraries`).
 
@@ -60,6 +60,7 @@ The platform folder has the layout Potluck serves from its programs folder
 | `build_number` | Commit count, as printed by `--version` |
 | `rpc_protocol` | The ggml RPC protocol version (`RPC_PROTO_*` in `ggml/include/ggml-rpc.h`); host and workers of one load must agree |
 | `fork.repository`, `fork.commit` | Where the source is |
+| `recipe_commit` | The commit whose build recipe (`.github/potluck/`) made the programs: the tagged commit. It equals `fork.commit` unless the release rebuilt an earlier source (below) |
 | `upstream.repository`, `upstream.base_commit` | The upstream llama.cpp commit the fork's own commits sit on |
 | `source_date_epoch` | Commit time, used as the timestamp of every archive entry |
 | `workflow_run` | The run that built the release |
@@ -93,6 +94,24 @@ The workflow builds both platforms in parallel (expect about an hour, most of
 it the CUDA build), assembles the assets, creates the release as a draft, downloads
 the uploaded assets again and verifies them, and only then publishes it. A tag
 is released once; to rebuild, cut a new tag.
+
+### Rebuild an earlier source with a changed recipe
+
+A change to the build recipe alone (a toolchain pin, one more CUDA
+architecture) does not change the llama code, but a commit that carries it
+would print a new commit in `--version`, and Potluck keys stored measurements
+and the same-build check on that commit. To keep the llama build, set
+`SOURCE_COMMIT` in `.github/potluck/source.env` to the full sha of the source
+commit, commit that together with the recipe change, and tag that commit. The
+release then builds the source commit's tree with the tagged commit's recipe:
+`llama_build`, `fork.commit` and `--version` name the source commit,
+`recipe_commit` the tagged one. `source-commit.sh` refuses the build when the
+source commit is not an ancestor of the tag, or when anything outside
+`.github/`, `docs/` and `*.md` changed in between. Empty `SOURCE_COMMIT`
+again in the first commit that changes the source.
+
+`potluck-llama-v0.3.1` is such a release: the source of `potluck-llama-v0.3.0`
+(`81fc5e87f`), with CUDA programs also built for compute capability 7.5.
 
 A dry run builds and assembles without publishing: start the workflow by hand
 (Actions, "Potluck llama release", "Run workflow") on any branch. The assets

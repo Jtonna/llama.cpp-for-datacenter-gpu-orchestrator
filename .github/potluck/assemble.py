@@ -94,6 +94,7 @@ def main():
     ap.add_argument("--src", default=".")
     ap.add_argument("--tag", required=True)
     ap.add_argument("--commit", required=True)
+    ap.add_argument("--recipe-commit", default="")
     ap.add_argument("--upstream-base", required=True)
     ap.add_argument("--upstream-repository", default="ggml-org/llama.cpp")
     ap.add_argument("--repository", required=True)
@@ -103,6 +104,9 @@ def main():
 
     if not re.fullmatch(r"[0-9a-f]{40}", a.commit):
         sys.exit("--commit must be a full 40-character sha")
+    recipe = a.recipe_commit or a.commit
+    if not re.fullmatch(r"[0-9a-f]{40}", recipe):
+        sys.exit("--recipe-commit must be a full 40-character sha")
     if not re.fullmatch(r"[0-9a-f]{40}", a.upstream_base):
         sys.exit("--upstream-base must be a full 40-character sha")
 
@@ -163,6 +167,7 @@ def main():
         "build_number": build_numbers.pop(),
         "rpc_protocol": rpc_proto(a.src),
         "fork": {"repository": a.repository, "commit": a.commit},
+        "recipe_commit": recipe,
         "upstream": {"repository": a.upstream_repository, "base_commit": a.upstream_base},
         "source_date_epoch": mtime,
         "workflow_run": a.run_url,

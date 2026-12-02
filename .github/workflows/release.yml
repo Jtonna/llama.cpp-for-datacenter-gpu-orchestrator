@@ -96,24 +96,29 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          commit=$(git rev-parse HEAD)
-          if [ "$REF_TYPE" = tag ]; then tag=$REF_NAME; else tag="dryrun-${commit:0:12}"; fi
+          recipe=$(git rev-parse HEAD)
+          # The source built (source.env): HEAD, or an earlier commit rebuilt
+          # with this commit's recipe. Its sha is the llama build.
+          commit=$(bash .github/potluck/source-commit.sh)
+          if [ "$REF_TYPE" = tag ]; then tag=$REF_NAME; else tag="dryrun-${recipe:0:12}"; fi
           git fetch --no-tags --quiet https://github.com/ggml-org/llama.cpp.git master
-          base=$(git merge-base HEAD FETCH_HEAD)
+          base=$(git merge-base "$commit" FETCH_HEAD)
           {
             echo "tag=$tag"
             echo "commit=$commit"
+            echo "recipe=$recipe"
             echo "base=$base"
-            echo "epoch=$(git log -1 --format=%ct HEAD)"
+            echo "epoch=$(git log -1 --format=%ct "$commit")"
           } >> "$GITHUB_OUTPUT"
-          echo "tag $tag, fork commit $commit, upstream base $base"
+          echo "tag $tag, fork commit $commit (recipe $recipe), upstream base $base"
           echo "fork commits on top of upstream:"
-          git log --oneline "$base..HEAD"
+          git log --oneline "$base..$commit"
 
       - name: Assemble archives, manifest and SHA256SUMS
         env:
           TAG: ${{ steps.meta.outputs.tag }}
           COMMIT: ${{ steps.meta.outputs.commit }}
+          RECIPE: ${{ steps.meta.outputs.recipe }}
           BASE: ${{ steps.meta.outputs.base }}
           EPOCH: ${{ steps.meta.outputs.epoch }}
           REPO: ${{ github.repository }}
@@ -121,7 +126,7 @@ jobs:
         run: |
           for p in dist/build-*; do mv "$p" "dist/${p#dist/build-}"; done
           python3 .github/potluck/assemble.py --dist dist --out release --src . \
-            --tag "$TAG" --commit "$COMMIT" --upstream-base "$BASE" \
+            --tag "$TAG" --commit "$COMMIT" --recipe-commit "$RECIPE" --upstream-base "$BASE" \
             --repository "$REPO" --source-date-epoch "$EPOCH" --run-url "$RUN_URL"
           bash .github/potluck/verify.sh release
           cat release/potluck-llama-manifest.json
@@ -166,6 +171,11 @@ jobs:
           commit=$(jq -r .llama_build release/potluck-llama-manifest.json)
           {
             echo "Potluck llama build \`$commit\` (fork commit), upstream base \`$(jq -r .upstream.base_commit release/potluck-llama-manifest.json)\`."
+            recipe=$(jq -r '.recipe_commit // empty' release/potluck-llama-manifest.json)
+            if [ -n "$recipe" ] && [ "$recipe" != "$commit" ]; then
+              echo
+              echo "The source of \`$commit\` built with the build recipe of \`$recipe\` (see .github/potluck/source.env)."
+            fi
             echo
             echo "Platforms: $(jq -r '.platforms | keys | join(", ")' release/potluck-llama-manifest.json)."
             echo "Verify a download with \`sha256sum -c SHA256SUMS\` (see docs/potluck-builds.md)."

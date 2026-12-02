@@ -4,8 +4,9 @@
 # the binaries plus build-info.json to /out/$PLATFORM.
 set -euo pipefail
 
+# The recipe (this folder) is mounted at /recipe, the source to build at /src.
 # shellcheck source=toolchain.env
-. /src/.github/potluck/toolchain.env
+. /recipe/toolchain.env
 
 case "$PLATFORM" in
   linux-amd64-vulkan) snapshot=$VULKAN_APT_SNAPSHOT; packages=$VULKAN_PACKAGES; flags=$VULKAN_CMAKE_FLAGS ;;

@@ -13,8 +13,10 @@
 #   BUILD_NICE  niceness of the compiler processes (default 0)
 #
 # The source tree must be a git checkout with full history (the build number
-# printed by --version is the commit count). It is mounted read-only; the build
-# directory lives inside the container. No GPU is given to the container.
+# printed by --version is the commit count). It is mounted read-only at /src,
+# this folder (the build recipe) at /recipe; the build directory lives inside
+# the container. No GPU is given to the container. Which commit's source is
+# built is set in source.env (see source-commit.sh).
 set -euo pipefail
 
 platform=${1:?platform}
@@ -40,10 +42,25 @@ fi
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 
+# The source to build (source.env): HEAD, or an earlier commit rebuilt with
+# this commit's recipe. An earlier commit is built from a full local clone
+# checked out at it, so `--version` reports that commit and its build number.
+source_commit=$("$here/source-commit.sh" "$src")
+build_src=$src
+if [ "$source_commit" != "$(git -C "$src" rev-parse HEAD)" ]; then
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  git clone --quiet --no-checkout "$src" "$tmp/src"
+  git -C "$tmp/src" checkout --quiet --detach "$source_commit"
+  build_src=$tmp/src
+  echo "building source commit $source_commit with the recipe of $(git -C "$src" rev-parse HEAD)"
+fi
+
 docker pull --quiet "$image"
 docker run --rm \
   --network bridge \
-  -v "$src:/src:ro" \
+  -v "$build_src:/src:ro" \
+  -v "$here:/recipe:ro" \
   -v "$out:/out" \
   -e PLATFORM="$platform" \
   -e IMAGE="$image" \
@@ -51,4 +68,4 @@ docker run --rm \
   -e BUILD_NICE="${BUILD_NICE:-0}" \
   -e HOST_UID="$(id -u)" \
   -e HOST_GID="$(id -g)" \
-  "$image" bash /src/.github/potluck/build-in-container.sh
+  "$image" bash /recipe/build-in-container.sh
