@@ -70,6 +70,13 @@ This file has two parts: the change log (what and why, oldest change first), the
 - **Measured effect:** Inkling 2 Mini (IQ4_XS file) on two game consoles as Vulkan workers, a CPU-only host, context 4096, `--tensor-split 6,43`, measured on 2026-11-29 and 30 with hand-started programs, not through Potluck. Previous fork build: wrong output, 1 token/s. This base without the two pull requests: wrong output. With #32532 only: correct output, 6.9 tokens/s. With both: correct output, 20.7 tokens/s over a 400-token answer. With both and direct file load in required mode: the same, and each worker read its share itself (`[file_load] done`, all tensors). Not yet measured on this base: the CUDA build, other models, larger contexts, load times.
 - **To do when upstream merges them:** move the fork onto the new upstream and drop the two carried commits.
 
+## 6. Qwen4 models (2026-12-03, `de949da2f`)
+
+- **What Potluck needed:** models of the Qwen4 architecture, for example Qwen4 35B-A3B.
+- **What the fork changed:** two upstream commits cherry-picked unchanged onto change 5 (`81fc5e87f`): upstream `7dca4a8da` (`qwen4exp : simplify the PLE conv graph`, #33380) as `56ebb614b`, and upstream `74e7f4465` (`model: qwen4`, #33626) as `de949da2f`. They were brought into `potluck` by a merge commit; `.github/potluck/source.env` names `de949da2f` as the source, so the programs report that commit as their llama build.
+- **Compatibility:** the RPC protocol stays 11.0.0 and the number of operations stays 101, so workers of change 5 and of this build speak the same protocol. Potluck still requires host and workers of one load from the same build.
+- **Checked:** the test suite at `de949da2f`: 25 of 25 passed.
+
 ## Measured results
 
 These are measurements on the fork's authors' own cluster and network, not general benchmarks. Other hardware or networks will give different numbers.
@@ -216,7 +223,7 @@ The former branches `ps5-parallel-upload-head` (`6cff7a968`), `ps5-loader-fixes`
 
 ## Builds and releases
 
-Release builds of `llama-server` and `rpc-server` are made by this repository's release workflow from `potluck-llama-v*` tags. `potluck-llama-v0.3.3` rebuilds the source of `potluck-llama-v0.3.0` (`81fc5e87f`, same llama build) with the CUDA programs also compiled for compute capability 7.5 (RTX 20 series); no code change. See [docs/potluck-builds.md](docs/potluck-builds.md) for what a release contains, how to cut one, how to verify a download and how Potluck consumes it.
+Release builds of `llama-server` and `rpc-server` are made by this repository's release workflow from `potluck-llama-v*` tags. `potluck-llama-v0.3.3` rebuilds the source of `potluck-llama-v0.3.0` (`81fc5e87f`, same llama build) with the CUDA programs also compiled for compute capability 7.5 (RTX 20 series); no code change. The next build is change 6: the source of `de949da2f` (Qwen4) with the same recipe. See [docs/potluck-builds.md](docs/potluck-builds.md) for what a release contains, how to cut one, how to verify a download and how Potluck consumes it.
 
 ## Licence
 

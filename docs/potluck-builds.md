@@ -113,6 +113,11 @@ again in the first commit that changes the source.
 `potluck-llama-v0.3.3` is such a release: the source of `potluck-llama-v0.3.0`
 (`81fc5e87f`), with CUDA programs also built for compute capability 7.5.
 
+The same setting also builds a source brought in by a merge: the Qwen4 change
+(`de949da2f`, two upstream commits on `81fc5e87f`) was merged into `potluck`,
+and `SOURCE_COMMIT` names `de949da2f`, so the programs report the tested commit
+as their llama build.
+
 A dry run builds and assembles without publishing: start the workflow by hand
 (Actions, "Potluck llama release", "Run workflow") on any branch. The assets
 are kept as the run's `release` artifact for seven days.
