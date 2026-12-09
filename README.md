@@ -11,9 +11,9 @@
 3. It makes that safe: a worker reads only a file whose size, header and sampled blocks match the host's, only inside its model folder (symlinks resolved), and a worker that stops answering ends the load after a bounded wait; in required mode a misconfigured worker fails the load with a named reason instead of silently falling back to the slow path.
 
 - With parallel upload, answers at temperature 0 with a fixed seed were byte-identical to stock on all 16 tested profiles, and generation speed was the same within noise (1-3%).
-- The fork's own changes touch seven files. It also carries two open upstream pull requests ([#32532](https://github.com/ggml-org/llama.cpp/pull/32532), [#29791](https://github.com/ggml-org/llama.cpp/pull/29791)); the first raises the RPC protocol version to 11.0.0, so host and workers must both be built from this fork until upstream merges it.
+- The fork's own changes touch seven files. The two upstream pull requests it used to carry ([#32532](https://github.com/ggml-org/llama.cpp/pull/32532), [#29791](https://github.com/ggml-org/llama.cpp/pull/29791)) are merged upstream now; the RPC protocol version, 11.0.0, is upstream's.
 - Used by [Potluck](https://github.com/Jtonna/datacenter-gpu-orchestrator), which pools mixed machines into one GPU cluster; every machine in a load runs programs built from this fork.
-- Upstream base [`9a278b02b`](https://github.com/ggml-org/llama.cpp/commit/9a278b02b83d476d7c9758c8c91e32392f896e66) (2026-11-30). Build from `potluck`, the default branch (called `ps5-direct-pull` until 23 November 2026 (UTC)); the other branches are not used for builds.
+- Upstream base [`5e01c729d`](https://github.com/ggml-org/llama.cpp/commit/5e01c729d7460409158a8b3c7e97c2056106d4de) (2026-12-09), merged in. Build from `potluck`, the default branch (called `ps5-direct-pull` until 23 November 2026 (UTC)); the other branches are not used for builds.
 
 What changed, why, and the measurements: [CHANGELOG_FOR_POTLUCK.md](CHANGELOG_FOR_POTLUCK.md). Release builds: [docs/potluck-builds.md](docs/potluck-builds.md).
 

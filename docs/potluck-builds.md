@@ -116,7 +116,9 @@ again in the first commit that changes the source.
 The same setting also builds a source brought in by a merge: the Qwen4 change
 (`de949da2f`, two upstream commits on `81fc5e87f`) was merged into `potluck`,
 and `SOURCE_COMMIT` names `de949da2f`, so the programs report the tested commit
-as their llama build.
+as their llama build. Change 7 does the same with the merge of upstream
+`5e01c729d`: `SOURCE_COMMIT` names that merge commit (`1493b6c36`), whose
+tree is the llama code of the documentation commit after it.
 
 A dry run builds and assembles without publishing: start the workflow by hand
 (Actions, "Potluck llama release", "Run workflow") on any branch. The assets
