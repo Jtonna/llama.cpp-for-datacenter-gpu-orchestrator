@@ -1704,6 +1704,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--ctx-checkpoints-device"}, "N",
+        string_format("keep the state of the newest N context checkpoints per slot on the devices that hold it instead of "
+            "copying it to the host; a checkpoint more than --checkpoint-min-step tokens past the last host-held one "
+            "is still copied to the host (default: %d, 0 = all on the host)", params.n_ctx_checkpoints_device),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("ctx-checkpoints-device must be non-negative");
+            }
+            params.n_ctx_checkpoints_device = value;
+        }
+    ).set_env("LLAMA_ARG_CTX_CHECKPOINTS_DEVICE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--checkpoint-near-min-step"}, "N",
         string_format("skip the context checkpoint at the start of a short prompt tail (the last user message or the last batches) "
             "when the previous checkpoint is at most N tokens back; the checkpoint before the final batch is always made "

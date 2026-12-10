@@ -668,6 +668,7 @@ struct common_params {
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
+    int32_t n_ctx_checkpoints_device = 0; // context checkpoints per slot whose state stays on the devices (0 = all are copied to the host)
     int32_t checkpoint_near_min_step = 0; // a checkpoint before the last prompt batch is skipped when the previous one is at most this many tokens back (0 = never skipped)
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
@@ -1378,6 +1379,11 @@ struct common_prompt_checkpoint {
     // (e.g. eagle3's deferred-boundary g_embd row)
     std::vector<uint8_t> data_spec;
 
+    // >= 0: the target state is kept on the devices under this storage key (llama_state_seq_get_data_dev),
+    // data_tgt holds only its metadata. dev_lease gives the key back when the checkpoint goes away.
+    int32_t dev_key = -1;
+    std::shared_ptr<void> dev_lease;
+
     size_t size() const;
 
     bool empty() const;
@@ -1388,10 +1394,12 @@ struct common_prompt_checkpoint {
             llama_pos pos_min,
             llama_pos pos_max);
 
-    void update_tgt(
+    // dev_key >= 0: keep the state on the devices under that key. Returns false if nothing was saved.
+    bool update_tgt(
             llama_context * ctx,
             llama_seq_id seq_id,
-            llama_state_seq_flags flags);
+            llama_state_seq_flags flags,
+            int32_t dev_key = -1);
 
     void update_dft(
             llama_context * ctx,

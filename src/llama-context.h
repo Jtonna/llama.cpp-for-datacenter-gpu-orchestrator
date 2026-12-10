@@ -178,7 +178,9 @@ struct llama_context {
 
     size_t state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags);
 
-    size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
+    // storage_key >= 0: with LLAMA_STATE_SEQ_FLAGS_ON_DEVICE, the device storage to use instead of the seq_id's
+    size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags, int32_t storage_key = -1);
+    void   state_seq_free_dev(int32_t storage_key);
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
 
     bool state_load_file(

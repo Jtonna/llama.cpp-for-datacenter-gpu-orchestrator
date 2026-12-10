@@ -2443,6 +2443,9 @@ void common_prompt_checkpoint::clear() {
     data_tgt.clear();
     data_dft.clear();
     data_spec.clear();
+
+    dev_key = -1;
+    dev_lease.reset();
 }
 
 void common_prompt_checkpoint::update_pos(
@@ -2454,22 +2457,37 @@ void common_prompt_checkpoint::update_pos(
     this->pos_max  = pos_max;
 }
 
-void common_prompt_checkpoint::update_tgt(
+bool common_prompt_checkpoint::update_tgt(
         llama_context * ctx,
         llama_seq_id seq_id,
-        llama_state_seq_flags flags) {
+        llama_state_seq_flags flags,
+        int32_t dev_key) {
     if (ctx == nullptr) {
-        return;
+        return true;
+    }
+
+    if (dev_key >= 0) {
+        flags |= LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
     }
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
     data_tgt.resize(ckpt_size);
 
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
+    const size_t n = dev_key >= 0 ?
+        llama_state_seq_get_data_dev(ctx, data_tgt.data(), ckpt_size, seq_id, flags, dev_key) :
+        llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {
+        if (dev_key >= 0) {
+            // the caller falls back to a checkpoint on the host
+            data_tgt.clear();
+            return false;
+        }
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
+
+    this->dev_key = dev_key;
+    return true;
 }
 
 void common_prompt_checkpoint::update_dft(
@@ -2500,6 +2518,10 @@ bool common_prompt_checkpoint::load_tgt(
 
     if (data_tgt.empty()) {
         return true;
+    }
+
+    if (dev_key >= 0) {
+        flags |= LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
     }
 
     const size_t n = llama_state_seq_set_data_ext(ctx, data_tgt.data(), data_tgt.size(), seq_id, flags);

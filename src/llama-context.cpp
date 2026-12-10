@@ -3911,23 +3911,30 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
     }
 }
 
-size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
+size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags, int32_t storage_key) {
+    // the id in the header names the device storage; state_seq_set_data() looks it up there
+    const llama_seq_id storage_id = (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) && storage_key >= 0 ? (llama_seq_id) storage_key : seq_id;
+
     std::unique_ptr<llama_io_write_i> io;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
-        io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
+        io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[storage_id]);
     } else {
         io = std::make_unique<llama_io_write_host>(dst, size);
     }
 
     try {
         io->write(&io_magic, sizeof(io_magic));
-        io->write(&seq_id, sizeof(seq_id));
+        io->write(&storage_id, sizeof(storage_id));
 
         return state_seq_write_data(*io, seq_id, flags);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
         return 0;
     }
+}
+
+void llama_context::state_seq_free_dev(int32_t storage_key) {
+    mem_storage.erase((llama_seq_id) storage_key);
 }
 
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
@@ -5103,6 +5110,18 @@ size_t llama_state_seq_get_data_ext(llama_context * ctx, uint8_t * dst, size_t s
 
     return ctx->state_seq_get_data(seq_id, dst, size, flags);
 }
+size_t llama_state_seq_get_data_dev(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags, int32_t key) {
+    ctx->synchronize();
+
+    return ctx->state_seq_get_data(seq_id, dst, size, flags | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE, key);
+}
+
+void llama_state_seq_free_dev(llama_context * ctx, int32_t key) {
+    ctx->synchronize();
+
+    ctx->state_seq_free_dev(key);
+}
+
 size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
     ctx->synchronize();
 
