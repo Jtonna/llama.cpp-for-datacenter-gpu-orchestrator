@@ -4582,6 +4582,19 @@ private:
                             slot.prompt.checkpoints.empty() ||
                             is_last_user_message || near_prompt_end ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+
+                    // A short append makes two checkpoints a few tokens apart: one where the new tokens start
+                    // (the last user message, or near the end of the prompt) and one before the final batch.
+                    // With --checkpoint-near-min-step the first is skipped while the previous checkpoint is close;
+                    // a later divergence inside the append then re-reads from that previous checkpoint.
+                    if (do_checkpoint && params_base.checkpoint_near_min_step > 0 &&
+                            slot.state != SLOT_STATE_DONE_PROMPT && !slot.prompt.checkpoints.empty() &&
+                            n_tokens_start >= slot.prompt.checkpoints.back()->n_tokens &&
+                            n_tokens_start <= slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_near_min_step) {
+                        SLT_TRC(slot, "skipping context checkpoint at n_tokens = %d, %d tokens after the previous one\n",
+                                (int) n_tokens_start, (int) (n_tokens_start - slot.prompt.checkpoints.back()->n_tokens));
+                        do_checkpoint = false;
+                    }
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
