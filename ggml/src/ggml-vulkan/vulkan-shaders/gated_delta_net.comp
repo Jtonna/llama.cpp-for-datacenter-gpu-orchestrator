@@ -47,6 +47,7 @@ layout(push_constant) uniform Parameters {
     uint spk1, spk2, spk3;
     uint spv1, spv2, spv3;
     uint spg1, spg2, spg3;
+    uint state_out; // 1: the final state goes to data_state_out (a fused copy into the recurrent cache)
 };
 
 layout(binding = 0) readonly  buffer QBuf     { FLOAT_TYPE data_q[];     };
@@ -62,6 +63,10 @@ layout(binding = 7)  readonly buffer PKBuf    { FLOAT_TYPE data_pk[];    };
 layout(binding = 8)  readonly buffer PVBuf    { FLOAT_TYPE data_pv[];    };
 layout(binding = 9)  readonly buffer PGBBuf   { FLOAT_TYPE data_pgb[];   };
 layout(binding = 10) readonly buffer NRepBuf  { int        data_n_rep[]; };
+
+// GATED_DELTA_NET + CPY of the state: the copy's destination. It may be the memory of data_state: every
+// invocation reads its part of a state column into registers before any invocation stores.
+layout(binding = 11)          buffer StateOutBuf { FLOAT_TYPE data_state_out[]; };
 
 #if !USE_SUBGROUP_ADD && !USE_SUBGROUP_CLUSTERED
 shared FLOAT_TYPE temp[SUBGROUP_SIZE];
@@ -253,8 +258,14 @@ void main() {
 
     // replay with keep: the state output is the state after the replay
     if (K == 1u && !(REPLAY != 0 && keep != 0)) {
-        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+        if (state_out != 0u) {
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                data_state_out[state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+            }
+        } else {
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+            }
         }
     }
 }
