@@ -3554,6 +3554,16 @@ public:
     }
 
     ~llama_io_write_device() {
+        if (!finished) {
+            finish();
+        }
+    }
+
+    // allocate the device buffers and copy the tensors into them
+    // returns false if a buffer could not be allocated; the storage is then empty
+    bool finish() {
+        finished = true;
+
         llama_memory_buffers mbufs_new;
 
         for (const auto & winfo : winfos) {
@@ -3620,6 +3630,12 @@ public:
 
                     mbuf_cur.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mbuf_cur.ctx.get(), buft));
 
+                    if (!mbuf_cur.buf) {
+                        LLAMA_LOG_WARN("%s: failed to allocate '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf_cur.total_size/1024.0/1024.0);
+                        mbufs.clear();
+                        return false;
+                    }
+
                     LLAMA_LOG_INFO("%s: allocated '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
                 } else {
                     //LLAMA_LOG_INFO("%s: reallocating tensors in '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
@@ -3644,6 +3660,8 @@ public:
             std::vector<ggml_tensor *> dsts(mbuf_cur.cpy.begin(), mbuf_cur.cpy.end());
             ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), mbuf_cur.org.size());
         }
+
+        return true;
     }
 
     void write(const void * src, size_t size) override {
@@ -3679,6 +3697,8 @@ private:
     std::vector<write_info> winfos;
 
     llama_memory_buffers & mbufs;
+
+    bool finished = false;
 };
 
 class llama_io_read_device : public llama_io_read_i {
@@ -3916,8 +3936,10 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
     const llama_seq_id storage_id = (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) && storage_key >= 0 ? (llama_seq_id) storage_key : seq_id;
 
     std::unique_ptr<llama_io_write_i> io;
+    llama_io_write_device * io_dev = nullptr;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
-        io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[storage_id]);
+        io_dev = new llama_io_write_device(dst, size, mem_storage[storage_id]);
+        io.reset(io_dev);
     } else {
         io = std::make_unique<llama_io_write_host>(dst, size);
     }
@@ -3926,7 +3948,16 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
         io->write(&io_magic, sizeof(io_magic));
         io->write(&storage_id, sizeof(storage_id));
 
-        return state_seq_write_data(*io, seq_id, flags);
+        const size_t res = state_seq_write_data(*io, seq_id, flags);
+
+        if (io_dev && !io_dev->finish()) {
+            // no device copy exists: the caller keeps the state on the host instead
+            io.reset();
+            mem_storage.erase(storage_id);
+            return 0;
+        }
+
+        return res;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
         return 0;
