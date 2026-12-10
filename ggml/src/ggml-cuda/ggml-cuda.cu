@@ -3507,7 +3507,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 const size_t scratch_before = scratch_log ? cuda_ctx->pool().reserved() : 0;
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 if (scratch_log && cuda_ctx->pool().reserved() > scratch_before) {
-                    GGML_LOG_INFO("ggml_cuda_scratch[%p]: %s (%s) grew the pool %.2f -> %.2f MiB\n", (void *) cuda_ctx, node->name, ggml_op_desc(node),
+                    GGML_LOG_INFO("ggml_cuda_scratch[%p]: %s (%s, src0 %s %lld x %lld x %lld, src1 %s %lld x %lld x %lld) grew the pool %.2f -> %.2f MiB\n",
+                        (void *) cuda_ctx, node->name, ggml_op_desc(node),
+                        node->src[0] ? ggml_type_name(node->src[0]->type) : "-", node->src[0] ? (long long) node->src[0]->ne[0] : 0LL,
+                        node->src[0] ? (long long) node->src[0]->ne[1] : 0LL, node->src[0] ? (long long) node->src[0]->ne[2] : 0LL,
+                        node->src[1] ? ggml_type_name(node->src[1]->type) : "-", node->src[1] ? (long long) node->src[1]->ne[0] : 0LL,
+                        node->src[1] ? (long long) node->src[1]->ne[1] : 0LL, node->src[1] ? (long long) node->src[1]->ne[2] : 0LL,
                         scratch_before / 1048576.0, cuda_ctx->pool().reserved() / 1048576.0);
                 }
                 if (!ok) {
@@ -3957,21 +3962,96 @@ static size_t ggml_backend_cuda_scratch_size(ggml_backend_t backend) {
 
 // scratch this backend will hold after running these nodes: the cuBLAS workspace of its handle (made on the
 // first matmul); the FA f16 K/V copies are in the compute buffer (get_alloc_size), the pool stays at a few MiB
+// pool bytes one MUL_MAT takes, following ggml_cuda_mul_mat's choice of kernel: the cuBLAS path converts src0/src1
+// to its compute type (and f16 dst), MMQ quantizes src1 to q8_1; the vector kernels and MMF take nothing
+static size_t ggml_cuda_mul_mat_pool_estimate(int device, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    const int cc        = ggml_cuda_info().devices[device].cc;
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    const int64_t ne10 = src1->ne[0], ne11 = src1->ne[1], ne12 = src1->ne[2], ne13 = src1->ne[3];
+    bool cublas = (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32;
+    if (!cublas) {
+        const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
+        if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, false)) {
+            return 0;
+        }
+        if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, false)) {
+            return 0;
+        }
+        if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+            return 0;
+        }
+        if (use_mmq_few || ggml_cuda_should_use_mmq(src0->type, cc, ne11, 0)) {
+            return (size_t) (ne13*ne12*ne11*GGML_PAD(ne10, MATRIX_ROW_PADDING)) * sizeof(block_q8_1_mmq)/QK8_1_MMQ + 4096;
+        }
+        cublas = true;
+    }
+    // ggml_cuda_mul_mat_cublas: compute type
+    ggml_type ct = src0->type;
+    if (ggml_is_quantized(ct) || ggml_needs_scale(ct)) {
+        ct = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        if (ggml_cuda_info().devices[device].prefer_fp32_acc) {
+            ct = GGML_TYPE_BF16;
+        }
+    } else if (ct == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
+        ct = GGML_TYPE_F32;
+    } else if (ct == GGML_TYPE_BF16 && !fast_bf16_hardware_available(cc)) {
+        if (GGML_CUDA_CC_IS_AMD(cc) && ne11 > 32) {
+            ct = GGML_TYPE_F32;
+        }
+        if (GGML_CUDA_CC_IS_NVIDIA(cc) && ne11 > (cc >= GGML_CUDA_CC_VOLTA ? 8 : 128)) {
+            ct = GGML_TYPE_F32;
+        }
+    }
+    const ggml_prec prec = ggml_prec_get_acc(dst);
+    if (prec == GGML_PREC_BF16 && ct == GGML_TYPE_F16) {
+        ct = fast_bf16_hardware_available(cc) ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+    } else if (prec == GGML_PREC_F32) {
+        ct = GGML_TYPE_F32;
+    }
+    const size_t ts = ggml_type_size(ct);
+    size_t size = 0;
+    if (src0->type != ct) {
+        // (F32 conversions of large F16/BF16 weights go in chunks of at most 512 MiB)
+        size += std::min<size_t>(ggml_nelements(src0)*ts, ct == GGML_TYPE_F32 ? 512ull*1024*1024 : SIZE_MAX);
+    }
+    if (src1->type != ct) {
+        size += ggml_nelements(src1)*ts;
+    }
+    if (ct != GGML_TYPE_F32) {
+        size += ggml_nelements(dst)*ts;
+    }
+    return size;
+}
+
+// scratch this backend will hold after running these nodes: the cuBLAS workspace of its handle (made on the first
+// matmul) and the pool, which grows to the largest single op's need (ops free what they take before the next op);
+// the FA f16 K/V copies are in the compute buffer (get_alloc_size). Pool needs counted: MUL_MAT (cuBLAS, MMQ).
 static size_t ggml_backend_cuda_graph_scratch_estimate(ggml_backend_t backend, ggml_tensor * const * nodes, int n_nodes) {
     const ggml_backend_cuda_context * ctx = (const ggml_backend_cuda_context *) backend->context;
-    bool has_mul_mat = false;
-    for (int i = 0; i < n_nodes && !has_mul_mat; i++) {
-        has_mul_mat = nodes[i]->op == GGML_OP_MUL_MAT || nodes[i]->op == GGML_OP_MUL_MAT_ID;
+    bool   has_mul_mat = false;
+    size_t pool_need   = 0;
+    for (int i = 0; i < n_nodes; i++) {
+        const ggml_tensor * node = nodes[i];
+        if (node->op == GGML_OP_MUL_MAT) {
+            has_mul_mat = true;
+            pool_need = std::max(pool_need, ggml_cuda_mul_mat_pool_estimate(ctx->device, node->src[0], node->src[1], node));
+        } else if (node->op == GGML_OP_MUL_MAT_ID) {
+            has_mul_mat = true;
+        }
     }
     if (!has_mul_mat) {
         return 0;
     }
+    // the pool maps whole granules (VMM) or keeps a little extra (legacy)
+    const size_t gran = ggml_cuda_info().devices[ctx->device].vmm ? ggml_cuda_info().devices[ctx->device].vmm_granularity : 1;
+    pool_need = gran > 1 ? GGML_PAD(pool_need, gran) : pool_need;
 #if defined(GGML_USE_HIP)
-    return 32 * 1024 * 1024;
+    const size_t workspace = 32 * 1024 * 1024;
 #else
     const int cc = ggml_cuda_info().devices[ctx->device].cc;
-    return (cc >= GGML_CUDA_CC_HOPPER) ? 32 * 1024 * 1024 : 4 * 1024 * 1024;
+    const size_t workspace = (cc >= GGML_CUDA_CC_HOPPER) ? 32 * 1024 * 1024 : 4 * 1024 * 1024;
 #endif
+    return workspace + pool_need;
 }
 
 bool ggml_backend_is_cuda(ggml_backend_t backend) {
