@@ -40,6 +40,7 @@ CMD_SET_TENSOR_HASH = 7
 CMD_HELLO = 14
 CMD_SET_TENSOR_2D = 18
 CMD_SET_TENSOR_FILE = 24
+CMD_SUPPORTS_OP = 23
 CMD_FILE_IDENTITY = 25
 TENSOR_DATA_CMDS = {CMD_SET_TENSOR, CMD_SET_TENSOR_HASH, CMD_SET_TENSOR_2D}
 RPC_CONN_CAPS_SIZE = 24
@@ -257,8 +258,8 @@ class Host:
             time.sleep(0.2)
         raise TestFailure("llama-server did not exit in time")
 
-    def complete(self) -> dict:
-        body = {"prompt": PROMPT, "n_predict": N_PREDICT, "temperature": 0, "seed": 42, "cache_prompt": False,
+    def complete(self, prompt: list[int] | None = None, n_predict: int = N_PREDICT) -> dict:
+        body = {"prompt": prompt or PROMPT, "n_predict": n_predict, "temperature": 0, "seed": 42, "cache_prompt": False,
                 "n_probs": 4, "return_tokens": True}
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}/completion", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
@@ -383,6 +384,10 @@ class Proxy:
     def weights_sent(self) -> list[str]:
         with self.lock:
             return list(self.weight_uploads)
+
+    def count(self, cmd: int) -> int:
+        with self.lock:
+            return self.frames[cmd]
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -818,6 +823,34 @@ def c_digest(h: Harness) -> None:
     check(d2[b.port] == d0[a.port] and d2[a.port] == d0[b.port] and d2[c.port] == d0[c.port],
           f"a worker holding another worker's share reports another digest: {d0} vs {d2}")
     check(len(set(d0.values())) == 3, f"different shares gave equal digests: {d0}")
+
+
+@case("rpc-supports-op-batched")
+def c_supports_op_batched(h: Harness) -> None:
+    """Change 10: a prompt of a new length (a new ubatch shape, so a new graph) costs at most one batched SUPPORTS_OP
+    request per worker, not one blocking request per node; a length seen before costs none; output identical."""
+    ref = reference(h)
+    w = h.worker()
+    x = h.proxy(w)
+    host = load_and_compare(h, [x.port], ref, {})
+    lengths = [5, 11, 17, 29, 41, 11, 29]
+    seen: set[int] = set()
+    deltas = []
+    for n in lengths:
+        before = x.count(CMD_SUPPORTS_OP)
+        out = host.complete([1] + [300 + i for i in range(n - 1)], n_predict=2)
+        check(out["tokens"] and len(out["tokens"]) == 2, f"prompt of {n} tokens: unexpected output {out}")
+        d = x.count(CMD_SUPPORTS_OP) - before
+        deltas.append((n, d))
+        if n in seen:
+            check(d == 0, f"prompt of a length seen before ({n}) sent {d} SUPPORTS_OP requests, expected 0")
+        else:
+            check(d <= 2, f"prompt of a new length ({n}) sent {d} SUPPORTS_OP requests, expected at most 2 "
+                          f"(one batched request per new graph)")
+        seen.add(n)
+    print("SUPPORTS_OP requests per prompt (length, requests):", deltas)
+    out = host.complete()
+    check(out == ref, f"output differs from the local reference after the new shapes\n  got: {out['tokens']}\n  ref: {ref['tokens']}")
 
 
 @case("known-gap-unreachable-worker-loads-locally")

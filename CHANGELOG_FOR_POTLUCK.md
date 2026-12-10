@@ -101,7 +101,7 @@ This file has two parts: the change log (what and why, oldest change first), the
 
 ## 9. Qwen4: one tensor per device hop instead of two (2026-12-10, `c96a1e243`)
 
-Made on `potluck` at `cd0148a68`, next to change 8 (a separate branch); the two touch different files.
+Made on `potluck` at `cd0148a68`, next to changes 8 and 10 (separate branches); the three touch different files. All three are merged in `release/potluck-llama-v0.4.1`.
 
 - **What Potluck needed:** less time per hop for Qwen4 split across the PS5 workers. On 2026-12-10, with three PS5 workers and a CUDA host, the hidden state crossed every device boundary as two f32 tensors, each fetched by the host with its own blocking `GET_TENSOR` and sent on with its own `SET_TENSOR`. The second fetch cost 0.6-1.0 ms per hop in decode (about 2.3 ms of a 27-28 ms token) and, with its `SET`, about 260 ms per hop of a 2.7 s 512-token prefill ubatch.
 - **What stock llama.cpp did:** each Qwen4 hyper-connection mixer starts with a plain `rms_norm` of the residual (no weight), then multiplies by the norm weight. The scheduler places an op by its weights; the plain norm has none, so it went to the previous op's device, which is the previous layer's. The split fell between the norm and its multiply, and the next device needed both the norm output and the residual (which the layer adds back at the end). Upstream already handles this for other models: a tensor named `norm` is pinned to its layer's device (`graph_get_cb` in `llama-context.cpp`), and `build_norm` uses that name. The Qwen4 mixer and its PLE norms do not go through `build_norm` and never used the name.
@@ -111,6 +111,16 @@ Made on `potluck` at `cd0148a68`, next to change 8 (a separate branch); the two 
 - **Compatibility:** no RPC change (protocol 11.0.0, 101 operations). Workers of `potluck-llama-v0.4.0` and of this build speak the same protocol; Potluck still requires host and workers of one load from the same build.
 - **Tests:** no new `tests/potluck` test. The change is in `src/models/`, outside the fork's own files listed for tests. Checking it needs a split across at least two devices: the scheduler debug output (`GGML_SCHED_DEBUG=2`) or the RPC trace should show one input per boundary, not two.
 - **Checked:** see the build record of 2026-12-10 (fork tests on the OMEN, CUDA build). Speed and output on the PS5s: to be measured by A/B.
+
+## 10. One SUPPORTS_OP request per new graph, not one per node (2026-12-10, `8925e84a1`)
+
+- **What Potluck needed:** a short time to first token for agent traffic, whose requests are short appends to a long conversation.
+- **What went wrong:** each prompt chunk of a new length (a new ubatch shape) is a new graph, and the host asked each RPC worker `SUPPORTS_OP` once per node of it, blocking, with the node's whole chain of sources in the request (16 KiB to 1 MiB). On Qwen4 35B-A3B over three consoles that was about 450 round trips per new shape, median 4.65 ms each: about 2 s. A "Say hi" request spent 5.9 s of its 8.2 s prompt time on it. Context checkpoints split prompts into extra odd-sized chunks, so a 15-token append paid it three times. Upstream's batched request (#32532, one request per graph, answers cached by exact layout) existed, but `llama_context` called it only from `graph_reserve`; `process_ubatch` rebuilt the graph and went straight to the scheduler, whose per-node queries then missed the cache one by one.
+- **What the fork changed:** `process_ubatch` calls the same device preprocess hook (`ggml_backend_dev_graph_preprocess`) after building a graph, before the scheduler splits it, as `graph_reserve` does. A new shape now costs one batched request per RPC worker (about 20 ms on a console for the whole graph at load); a shape seen before costs none, because every node's answer is cached and the hook sends nothing. The cache key is unchanged (exact layout, including the batch dimension), so no answer is reused across shapes on which a backend could decide differently. One code file, `src/llama-context.cpp`.
+- **How Potluck uses it:** nothing to set; it is in the host `llama-server`.
+- **Compatibility:** no wire change; the RPC protocol stays 11.0.0 and the worker (`rpc-server`) is unchanged. Potluck still requires host and workers of one load from the same build, so a release ships both as usual.
+- **Not changed:** a few queries made while the graph is being built (the MoE cache's support checks, about 5 per worker per new shape) still go one at a time, with the node's whole chain of sources in the request.
+- **Checked:** on 2026-12-10, `.github/potluck/test.sh --potluck-only` at `8925e84a1`: 18 of 18 passed. `rpc-supports-op-batched` (new): 2 `SUPPORTS_OP` requests for each of five new prompt lengths, 0 for the two repeated lengths, output identical. The same tree with `src/llama-context.cpp` from `cd0148a68` (no change 10) fails it: 19 requests for the first new length. Not yet measured on the cluster; from the T1 trace the expected saving is about 2 s per new shape (450 round trips of median 4.65 ms replaced by 3 batched requests of about 20-30 ms each, plus the remaining build-time queries, about 0.1-0.15 s).
 
 ## Measured results
 
@@ -201,6 +211,8 @@ The original eight commits, for reference:
 
 Together the fork's own changes touch seven files: `src/llama-model-loader.cpp`, `src/llama-model-loader.h`, `src/llama-model.cpp`, `ggml/include/ggml-rpc.h`, `ggml/src/ggml-rpc/ggml-rpc.cpp`, `tools/rpc/rpc-server.cpp` and `tools/server/server-context.cpp`.
 
+Changes 8 to 10 (2026-12-10, release `potluck-llama-v0.4.1`) add one file each and no RPC change: `ggml/src/ggml-vulkan/ggml-vulkan.cpp` (change 8), `src/models/qwen4exp.cpp` (change 9) and `src/llama-context.cpp` (change 10, tested by `rpc-supports-op-batched`).
+
 ## Parallel upload
 
 - **Mechanism.** The model loader starts one thread per context (one context per buffer type: one per worker device and one per local device), joins them all, then synchronises each asynchronous upload backend once. On the mmap path, a tensor in a non-host buffer whose device supports asynchronous sets and events is sent with an asynchronous set on a backend created for that device; this covers RPC workers, and also local GPUs that report these capabilities. Shared loader state is updated under one load lock. If the progress callback cancels the load, or a worker refuses a read in required mode, a flag stops the other threads at their next tensor; an exception from any thread is rethrown after all threads have finished.
@@ -274,6 +286,7 @@ Regression tests for the fork's own changes, so that an upstream sync that break
 | `file-load-fallback` | Default mode with a matching, a mismatching and a plain worker: the first reads its share, the other two get theirs over the socket, output identical |
 | `file-load-timeout` | `GGML_RPC_FILE_LOAD_TIMEOUT=2`, a worker stopped with `SIGSTOP` when the identity check reaches it, then when its first file read does: the host aborts (`SIGABRT`) with `rpc_file_load_timeout: endpoint=... command=FILE_IDENTITY` (then `SET_TENSOR_FILE`) `timeout_s=2`, within the timeout plus 30 s |
 | `file-load-digest` | `GGML_RPC_FILE_LOAD_DIGEST=1`: the same digests on a second load; when two workers swap shares their digests swap; three shares give three digests |
+| `rpc-supports-op-batched` | Change 10: through the proxy, prompts of five new lengths each send at most 2 `SUPPORTS_OP` requests (one batched request per new graph), a length seen before sends none; output identical afterwards. Without the change the same prompts send one request per queried node |
 | `known-gap-unreachable-worker-loads-locally` | Records the known gap below |
 
 How to run, after every upstream sync: `.github/potluck/test.sh --potluck-only <out-dir>` (Docker, no GPU; builds only `llama-server`, `ggml-rpc-server` and the test library, then runs these cases), or in an existing build with `-DGGML_RPC=ON`, tests, tools and the server (Linux) `ctest -L potluck` (about 15 s; needs `python3` with `numpy`). The whole suite: `.github/potluck/test.sh <out-dir>`. `POTLUCK_TEST_MODEL=/path/model.gguf` runs the cases with a real model instead of the generated one, slower and with more memory.
