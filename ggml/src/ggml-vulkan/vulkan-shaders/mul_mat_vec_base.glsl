@@ -37,6 +37,8 @@ layout (push_constant) uniform parameter
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+    float post_scale;
+    uint post_rows;
 #endif
 } p;
 
@@ -103,6 +105,31 @@ layout (constant_id = 2) const uint NUM_COLS = 1;
         (acc) *= FLOAT_TYPE(data_fuse0[WEIGHT_SCALE_INDEX(row)]); \
     }
 
+// post ops of a fused chain, applied to a finished result just before it is stored at data_d[d_idx]
+FLOAT_TYPE mmv_post(const FLOAT_TYPE v, const uint d_idx, const uint row) {
+    if ((p.fusion_flags & (MAT_VEC_FUSION_FLAGS_POST_SCALE | MAT_VEC_FUSION_FLAGS_GLU_GATE | MAT_VEC_FUSION_FLAGS_GLU_UP | MAT_VEC_FUSION_FLAGS_SILU_OUT)) == 0) {
+        return v;
+    }
+    float f = float(v);
+#ifndef MUL_MAT_ID
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_POST_SCALE) != 0) {
+        f *= p.post_scale;
+    }
+#endif
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_GLU_GATE) != 0) {
+        f = f / (1.0f + exp(-f)) * float(data_fuse0[d_idx]);
+    } else if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_GLU_UP) != 0) {
+        const float g = float(data_fuse0[d_idx]);
+        f = g / (1.0f + exp(-g)) * f;
+    }
+#ifndef MUL_MAT_ID
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SILU_OUT) != 0 && row < p.post_rows) {
+        data_fuse1[row] = D_TYPE(f / (1.0f + exp(-f)));
+    }
+#endif
+    return FLOAT_TYPE(f);
+}
+
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
 void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
@@ -138,7 +165,7 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
                     temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(mmv_post(temp[j][n], j*p.batch_stride_d + d_offset + first_row + n, first_row + n));
             }
         }
     }
@@ -197,7 +224,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                     temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(mmv_post(temp[j][n], j*p.batch_stride_d + d_offset + first_row + n, first_row + n));
             }
         }
     }
@@ -246,7 +273,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                     tmpsh[j][n][0] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(tmpsh[j][n][0]);
+                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(mmv_post(tmpsh[j][n][0], j*p.batch_stride_d + d_offset + first_row + n, first_row + n));
             }
         }
     }

@@ -7712,6 +7712,152 @@ struct test_mul_mat_id_fusion : public test_case {
     }
 };
 
+// GGML_OP_MUL_MAT (mat-vec) + GGML_OP_SCALE + view of the leading rows + SILU, with the rows after the view read too
+// (the hyper-connection mixer of qwen4exp and dsv4: lo = silu(scale(W x)[0:n_lo]), inject = scale(W x)[n_lo:])
+struct test_mul_mat_scale_silu : public test_case {
+    const ggml_type type_a;
+    const int64_t m;     // rows of the matrix
+    const int64_t n_lo;  // leading rows that go through the silu
+    const int64_t k;
+    const int64_t n;     // result vectors, 1 for the fused path
+    const float scale;
+
+    std::string vars() override {
+        return VARS_TO_STR6(type_a, m, n_lo, k, n, scale);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SCALE_SILU";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_mul_mat_scale_silu(ggml_type type_a = GGML_TYPE_Q8_0, int64_t m = 260, int64_t n_lo = 256, int64_t k = 8192, int64_t n = 1, float scale = 0.25f)
+        : type_a(type_a), m(m), n_lo(n_lo), k(k), n(n), scale(scale) {
+        GGML_ASSERT(n_lo <= m);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_set_name(a, "a");
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * scaled = ggml_scale(ctx, ggml_mul_mat(ctx, a, b), scale);
+        ggml_tensor * lo = ggml_silu(ctx, ggml_view_2d(ctx, scaled, n_lo, n, scaled->nb[1], 0));
+
+        // the stored scale output has more readers: the rows after the view, and all rows
+        ggml_tensor * out = ggml_scale(ctx, scaled, 0.5f);
+        if (n_lo < m) {
+            ggml_tensor * rest = ggml_sigmoid(ctx, ggml_view_2d(ctx, scaled, m - n_lo, n, scaled->nb[1], ggml_row_size(scaled->type, n_lo)));
+            out = ggml_add(ctx, out, ggml_concat(ctx, lo, rest, 0));
+        } else {
+            out = ggml_add(ctx, out, lo);
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
+// two GGML_OP_MUL_MAT (mat-vec) or GGML_OP_MUL_MAT_ID with the same input + split SWIGLU (shared expert / experts FFN)
+struct test_mul_mat_glu : public test_case {
+    const ggml_type type_a;
+    const bool id;          // MUL_MAT_ID with n_used of n_mats experts
+    const int n_mats;
+    const int n_used;
+    const int64_t m;
+    const int64_t n;        // tokens
+    const int64_t k;
+    const bool gate_last;   // graph order: up, gate, swiglu (the fused mat-vec is the gate) instead of gate, up, swiglu
+    const bool skip;        // set some ids to a negative value
+
+    std::string vars() override {
+        return VARS_TO_STR9(type_a, id, n_mats, n_used, m, n, k, gate_last, skip);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return id ? "MUL_MAT_ID_GLU" : "MUL_MAT_GLU";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_mul_mat_glu(ggml_type type_a = GGML_TYPE_Q8_0, bool id = false, int n_mats = 16, int n_used = 8,
+            int64_t m = 512, int64_t n = 1, int64_t k = 2048, bool gate_last = false, bool skip = false)
+        : type_a(type_a), id(id), n_mats(n_mats), n_used(n_used), m(m), n(n), k(k), gate_last(gate_last), skip(skip) {
+        GGML_ASSERT(n_used <= n_mats);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * gate = nullptr;
+        ggml_tensor * up = nullptr;
+
+        if (id) {
+            ggml_tensor * as_gate = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+            ggml_set_name(as_gate, "as");
+            ggml_tensor * as_up = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+            ggml_set_name(as_up, "as_up");
+
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+            ggml_set_name(ids, "ids");
+            if (n_used != n_mats) {
+                ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+                ggml_set_name(ids, "view_of_ids");
+            }
+
+            ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, n);
+            ggml_set_name(b, "b");
+
+            auto build_mul_mat_id = [&](ggml_tensor * a) {
+                ggml_tensor * s = ggml_needs_scale(type_a) ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_mats) : nullptr;
+                return ggml_mul_mat_id_ext(ctx, a, b, ids, s, nullptr);
+            };
+            gate = build_mul_mat_id(as_gate);
+            up   = build_mul_mat_id(as_up);
+        } else {
+            ggml_tensor * a_gate = ggml_new_tensor_2d(ctx, type_a, k, m);
+            ggml_set_name(a_gate, "a_gate");
+            ggml_tensor * a_up = ggml_new_tensor_2d(ctx, type_a, k, m);
+            ggml_set_name(a_up, "a_up");
+            ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+            ggml_set_name(b, "b");
+
+            gate = ggml_mul_mat(ctx, a_gate, b);
+            up   = ggml_mul_mat(ctx, a_up, b);
+        }
+        ggml_set_name(gate, "gate");
+        ggml_set_name(up, "up");
+
+        if (gate_last && mode == MODE_TEST) {
+            // order the up mat-vec before the gate
+            ggml_build_forward_expand(gf, up);
+        }
+
+        ggml_tensor * out = ggml_swiglu_split(ctx, gate, up);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        if (id) {
+            init_mul_mat_id_tensors(ctx, n_mats, skip);
+        } else {
+            test_case::initialize_tensors(ctx);
+        }
+    }
+};
+
 struct test_mul_mat_id_shared : public test_case {
     const ggml_type type;
     const int64_t n;
@@ -15066,6 +15212,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 4, 2, false, 32, n, 1));
     }
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3));
+
+    // mat-vec chains fused into the mat-vec's result store (decode shapes of qwen4exp and small odd ones)
+    for (ggml_type type_a : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
+        test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 260, 256, 8192, 1, 0.25f));
+        test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 67, 63, 512, 1, -1.5f));
+        test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 33, 33, 256, 1, 0.25f));
+        test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 260, 256, 2048, 3, 0.25f));
+
+        for (bool gate_last : { false, true }) {
+            test_cases.emplace_back(new test_mul_mat_glu(type_a, false, 1, 1, 512, 1, 2048, gate_last));
+            test_cases.emplace_back(new test_mul_mat_glu(type_a, false, 1, 1, 33, 1, 256, gate_last));
+            test_cases.emplace_back(new test_mul_mat_glu(type_a, false, 1, 1, 512, 5, 2048, gate_last));
+            test_cases.emplace_back(new test_mul_mat_glu(type_a, true, 16, 8, 512, 1, 2048, gate_last));
+            test_cases.emplace_back(new test_mul_mat_glu(type_a, true, 16, 8, 512, 3, 2048, gate_last));
+            test_cases.emplace_back(new test_mul_mat_glu(type_a, true, 8, 4, 65, 1, 256, gate_last, true));
+            test_cases.emplace_back(new test_mul_mat_glu(type_a, true, 16, 8, 96, 12, 512, gate_last));
+        }
+    }
     for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
         for (int64_t n : { 1, 2, 3, 4, 8, 9 }) {
             test_cases.emplace_back(new test_mul_mat_id_shared(type, n));

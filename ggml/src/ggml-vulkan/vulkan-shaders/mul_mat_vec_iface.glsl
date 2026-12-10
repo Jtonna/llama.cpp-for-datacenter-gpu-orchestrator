@@ -9,6 +9,14 @@
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
+// result post ops, applied last (see mmv_post in mul_mat_vec_base.glsl)
+// _POST_SCALE (dense only): multiply by p.post_scale
+// _GLU_GATE / _GLU_UP: the result is the gate / up half of a split swiglu, the other half is in data_fuse0
+// _SILU_OUT (dense only): also write silu(result) of the first p.post_rows rows to data_fuse1
+#define MAT_VEC_FUSION_FLAGS_POST_SCALE 0x80
+#define MAT_VEC_FUSION_FLAGS_GLU_GATE 0x100
+#define MAT_VEC_FUSION_FLAGS_GLU_UP 0x200
+#define MAT_VEC_FUSION_FLAGS_SILU_OUT 0x400
 
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
 #if defined(A_TYPEV4)
@@ -35,7 +43,8 @@ layout (binding = 1) readonly buffer BV4 {B_TYPEV4 data_b_v4[];};
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 
 layout (binding = 3) readonly buffer Fuse0 {D_TYPE data_fuse0[];};
-layout (binding = 4) readonly buffer Fuse1 {D_TYPE data_fuse1[];};
+// not readonly: MAT_VEC_FUSION_FLAGS_SILU_OUT writes a second result through this binding
+layout (binding = 4) buffer Fuse1 {D_TYPE data_fuse1[];};
 
 #ifdef MUL_MAT_ID
 layout (binding = 5) readonly buffer IDS {int data_ids[];};

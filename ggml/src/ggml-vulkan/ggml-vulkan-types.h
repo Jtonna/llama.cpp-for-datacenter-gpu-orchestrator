@@ -621,6 +621,8 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
 
 // scale_out*sigmoid(x) as the hc_post weights (qwen4exp graph without the 1/hc input scale)
 static constexpr std::initializer_list<ggml_op> hc_post_sigmoid_gate_pattern { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+// mat-vec -> scale -> silu of the leading rows (qwen4exp/dsv4 hyper-connection mixer: lo = silu(scale(W x)[0:n_lo]))
+static constexpr std::initializer_list<ggml_op> mul_mat_scale_view_silu_pattern { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
 
 static constexpr std::initializer_list<std::array<int, 3>> hc_post_sigmoid_gate_edges {
     { 1, 0, 0 }, // scale->src[0]   == sigmoid
@@ -1109,6 +1111,8 @@ struct vk_device_struct {
     ggml_backend_buffer_type buffer_type;
 
     bool disable_fusion;
+    bool disable_fusion_mat_vec_post; // GGML_VK_DISABLE_FUSION_MAT_VEC_POST: mat-vec + scale + silu chains
+    bool disable_fusion_mat_vec_glu;  // GGML_VK_DISABLE_FUSION_MAT_VEC_GLU: mat-vec (dense or by expert id) + split swiglu
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
     std::map<std::string, uint64_t> fusion_counts;
@@ -1215,6 +1219,11 @@ typedef std::vector<vk_submission> vk_sequence;
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
+// post ops on the finished result, see mul_mat_vec_iface.glsl
+#define MAT_VEC_FUSION_FLAGS_POST_SCALE 0x80
+#define MAT_VEC_FUSION_FLAGS_GLU_GATE 0x100
+#define MAT_VEC_FUSION_FLAGS_GLU_UP 0x200
+#define MAT_VEC_FUSION_FLAGS_SILU_OUT 0x400
 
 struct vk_staging_memcpy {
     vk_staging_memcpy(void * _dst, const void * _src, size_t _n) : dst(_dst), src(_src), n(_n) {}
@@ -1422,6 +1431,8 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    // MAT_VEC_FUSION_FLAGS_POST_SCALE/_GLU_GATE/_GLU_UP/_SILU_OUT of the mat-vec chain being fused, 0 if none
+    uint32_t fused_mat_vec_post_flags {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER
