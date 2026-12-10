@@ -5983,6 +5983,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->disable_fusion = getenv("GGML_VK_DISABLE_FUSION") != nullptr;
         device->disable_fusion_mat_vec_post = getenv("GGML_VK_DISABLE_FUSION_MAT_VEC_POST") != nullptr;
         device->disable_fusion_mat_vec_glu = getenv("GGML_VK_DISABLE_FUSION_MAT_VEC_GLU") != nullptr;
+        device->disable_fusion_moe_sum = getenv("GGML_VK_DISABLE_FUSION_MOE_SUM") != nullptr;
         device->disable_stream_k = getenv("GGML_VK_DISABLE_STREAM_K") != nullptr;
         device->force_stream_k = getenv("GGML_VK_FORCE_STREAM_K") != nullptr;
 
@@ -9324,7 +9325,13 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 
     uint32_t fusion_flags = 0;
 
-    if (ctx->fused_mat_vec_post_flags != 0) {
+    const bool sum_experts = (ctx->fused_mat_vec_post_flags & MAT_VEC_FUSION_FLAGS_SUM_EXPERTS) != 0;
+    if (sum_experts) {
+        // MUL_MAT_ID + MUL + VIEWs + ADDs: d_D is the last ADD, the router weights are indexed by the expert slot
+        GGML_ASSERT(nei1 == 1);
+        d_F0 = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + 1]->src[1]);
+        fusion_flags |= MAT_VEC_FUSION_FLAGS_SUM_EXPERTS;
+    } else if (ctx->fused_mat_vec_post_flags != 0) {
         // MUL_MAT_ID + GLU: the other half of the split swiglu is read at the index of the result
         GGML_ASSERT(ctx->num_additional_fused_ops == 1);
         const ggml_tensor * glu = cgraph->nodes[node_idx + 1];
@@ -9344,7 +9351,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     }
 
     vk_subbuffer d_F1 = d_D;
-    if (ctx->num_additional_fused_ops > 1) {
+    if (ctx->num_additional_fused_ops > 1 && !sum_experts) {
         const ggml_tensor * scale = cgraph->nodes[node_idx + 2]->src[1];
 
         d_F1 = ggml_vk_tensor_subbuffer(ctx, scale);
@@ -9367,7 +9374,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     for (uint32_t expert_i1 = 0; expert_i1 < nei1; ++expert_i1) {
         const vk_mat_vec_id_push_constants pc = {
             (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne01,
-            stride_batch_x, stride_batch_y, (uint32_t)(ne20 * ne21),
+            stride_batch_x, stride_batch_y, (uint32_t)(sum_experts ? ne20 : ne20 * ne21),
             fusion_flags,
             (uint32_t)nei0, (uint32_t)ne11, expert_i1, nbi1
         };
@@ -9380,7 +9387,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
                 d_F1,
                 d_ids,
             },
-            pc, { groups_x, (uint32_t)nei0, groups_z });
+            pc, { groups_x, sum_experts ? 1u : (uint32_t)nei0, groups_z });
     }
 
     if (x_non_contig) {
@@ -16165,6 +16172,86 @@ static uint32_t ggml_vk_can_fuse_mat_vec_glu(const ggml_backend_vk_context * ctx
     return is_gate ? MAT_VEC_FUSION_FLAGS_GLU_GATE : MAT_VEC_FUSION_FLAGS_GLU_UP;
 }
 
+// The MoE expert output: MUL_MAT_ID (mat-vec) -> MUL by the router weights -> one VIEW per expert slot -> ADD chain.
+// One dispatch stores the weighted sum over the slots. Returns the number of fused nodes, or 0.
+static int ggml_vk_can_fuse_moe_sum(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (ctx->device->disable_fusion_moe_sum || node_idx + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    if (cgraph->nodes[node_idx]->op != GGML_OP_MUL_MAT_ID || cgraph->nodes[node_idx + 1]->op != GGML_OP_MUL) {
+        return 0;
+    }
+    // the mat-vec with the weights as its scale, as MUL_MAT_ID_MUL
+    if (!ggml_vk_can_fuse(ctx, cgraph, node_idx, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL })) {
+        return 0;
+    }
+
+    const ggml_tensor * mmid = cgraph->nodes[node_idx];
+    const ggml_tensor * mul  = cgraph->nodes[node_idx + 1];
+
+    const int n_used = (int)mul->ne[1];
+    const int count  = 2 + n_used + (n_used - 1);
+    if (n_used < 2 || count >= 32 || node_idx + count > cgraph->n_nodes) {
+        return 0;
+    }
+    // one token: the weights are indexed by the expert slot only
+    if (mul->type != GGML_TYPE_F32 || mul->ne[2] != 1 || mul->ne[3] != 1 || mmid->src[2]->ne[0] != n_used || mmid->src[2]->ne[1] != 1) {
+        return 0;
+    }
+
+    ggml_op ops[32];
+    ops[0] = GGML_OP_MUL_MAT_ID;
+    ops[1] = GGML_OP_MUL;
+    for (int e = 0; e < n_used; ++e) {
+        ops[2 + e] = GGML_OP_VIEW;
+    }
+    for (int e = 0; e < n_used - 1; ++e) {
+        ops[2 + n_used + e] = GGML_OP_ADD;
+    }
+    const int last = node_idx + count - 1;
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, count, ops, &last, 1)) {
+        return 0;
+    }
+
+    // view e is the result of expert slot e
+    for (int e = 0; e < n_used; ++e) {
+        const ggml_tensor * view = cgraph->nodes[node_idx + 2 + e];
+        if (view->src[0] != mul || view->view_src != mul || view->view_offs != e * mul->nb[1] ||
+            view->type != GGML_TYPE_F32 || view->nb[0] != sizeof(float) ||
+            view->ne[0] != mul->ne[0] || view->ne[1] != 1 || view->ne[2] != 1 || view->ne[3] != 1) {
+            return 0;
+        }
+    }
+    // add 0 is view 0 + view 1, add e is add e-1 + view e+1
+    for (int e = 0; e < n_used - 1; ++e) {
+        const ggml_tensor * add = cgraph->nodes[node_idx + 2 + n_used + e];
+        const ggml_tensor * a = e == 0 ? cgraph->nodes[node_idx + 2] : cgraph->nodes[node_idx + 2 + n_used + e - 1];
+        const ggml_tensor * b = cgraph->nodes[node_idx + 2 + e + 1];
+        if (!((add->src[0] == a && add->src[1] == b) || (add->src[0] == b && add->src[1] == a))) {
+            return 0;
+        }
+        if (add->type != GGML_TYPE_F32 || !ggml_are_same_shape(add, b)) {
+            return 0;
+        }
+    }
+
+    const ggml_tensor * dst = cgraph->nodes[last];
+    if (!ggml_is_contiguous(dst) || get_misalign_bytes(ctx, dst) != 0) {
+        return 0;
+    }
+    // every row of the result reads all of the input: when the allocator put the result over an input,
+    // fall back to MUL_MAT_ID_MUL + MULTI_ADD
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        if (mmid->src[s] && ggml_vk_tensors_overlap(mmid->src[s], dst, false)) {
+            return 0;
+        }
+    }
+    if (ggml_vk_tensors_overlap(mul->src[1], dst, false)) {
+        return 0;
+    }
+    return count;
+}
+
 bool ggml_vk_can_fuse_ssm_conv(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                       int node_idx, int num_extra) {
     const ggml_tensor * conv = cgraph->nodes[node_idx];
@@ -16849,7 +16936,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         // the fused result in an elementwise-way. This affects whether the memory for
         // the src is allowed to overlap the memory for the destination.
         // The array is sized to handle the largest fusion (asserted later).
-        bool op_srcs_fused_elementwise[13];
+        bool op_srcs_fused_elementwise[32];
 
         ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
         ctx->fused_topk_moe_scale = false;
@@ -16875,6 +16962,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 fusion_string = "MUL_MAT_ADD";
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = true;
+            } else if (const int moe_sum_count = ggml_vk_can_fuse_moe_sum(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = moe_sum_count - 1;
+                ctx->fused_mat_vec_post_flags = MAT_VEC_FUSION_FLAGS_SUM_EXPERTS;
+                fusion_string = "MUL_MAT_ID_MUL_SUM";
+                std::fill_n(op_srcs_fused_elementwise, moe_sum_count, false);
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID, GGML_OP_MUL })) {
                 ctx->num_additional_fused_ops = 2;
                 fusion_string = "MUL_MAT_ID_ADD_ID_MUL";

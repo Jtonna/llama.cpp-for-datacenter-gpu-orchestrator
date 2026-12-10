@@ -17,6 +17,9 @@
 #define MAT_VEC_FUSION_FLAGS_GLU_GATE 0x100
 #define MAT_VEC_FUSION_FLAGS_GLU_UP 0x200
 #define MAT_VEC_FUSION_FLAGS_SILU_OUT 0x400
+// _SUM_EXPERTS (id only): one workgroup computes a row for every expert slot and stores the sum of the results,
+// each weighted by data_fuse0[slot]; the result is [rows] per token instead of [rows, n_expert_used]
+#define MAT_VEC_FUSION_FLAGS_SUM_EXPERTS 0x800
 
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
 #if defined(A_TYPEV4)

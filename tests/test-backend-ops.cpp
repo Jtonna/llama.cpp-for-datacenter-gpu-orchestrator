@@ -7857,6 +7857,87 @@ struct test_mul_mat_glu : public test_case {
     }
 };
 
+// the MoE expert output: GGML_OP_MUL_MAT_ID (down) * router weights, one view per expert slot, add chain
+struct test_moe_down_sum : public test_case {
+    const ggml_type type_a;
+    const int n_mats;
+    const int n_used;
+    const int64_t m;
+    const int64_t n;   // tokens
+    const int64_t k;
+    const bool skip;   // set some ids to a negative value
+
+    std::string vars() override {
+        return VARS_TO_STR7(type_a, n_mats, n_used, m, n, k, skip);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_DOWN_SUM";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_moe_down_sum(ggml_type type_a = GGML_TYPE_Q6_K, int n_mats = 16, int n_used = 8,
+            int64_t m = 2048, int64_t n = 1, int64_t k = 512, bool skip = false)
+        : type_a(type_a), n_mats(n_mats), n_used(n_used), m(m), n(n), k(k), skip(skip) {
+        GGML_ASSERT(n_used <= n_mats);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_set_name(as, "as");
+
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        ggml_set_name(ids, "ids");
+        if (n_used != n_mats) {
+            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+            ggml_set_name(ids, "view_of_ids");
+        }
+
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n_used, n);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * s = ggml_needs_scale(type_a) ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_mats) : nullptr;
+        ggml_tensor * experts = ggml_mul_mat_id_ext(ctx, as, b, ids, s, nullptr);
+
+        ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
+        ggml_set_name(weights, "weights");
+
+        experts = ggml_mul(ctx, experts, weights);
+        if (mode == MODE_TEST) {
+            ggml_build_forward_expand(gf, experts);
+        }
+
+        // the views before the adds, as llm_graph_context::build_moe_ffn orders them
+        std::vector<ggml_tensor *> views(n_used);
+        for (int e = 0; e < n_used; ++e) {
+            views[e] = ggml_view_2d(ctx, experts, m, n, experts->nb[2], e * experts->nb[1]);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, views[e]);
+            }
+        }
+        ggml_tensor * out = views[0];
+        for (int e = 1; e < n_used; ++e) {
+            out = ggml_add(ctx, out, views[e]);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, out);
+            }
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats, skip);
+    }
+};
+
 struct test_mul_mat_id_shared : public test_case {
     const ggml_type type;
     const int64_t n;
@@ -15213,7 +15294,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3));
 
     // mat-vec chains fused into the mat-vec's result store (decode shapes of qwen4exp and small odd ones)
-    for (ggml_type type_a : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
+    for (ggml_type type_a : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+        test_cases.emplace_back(new test_moe_down_sum(type_a, 16, 8, 2048, 1, 512));
+        test_cases.emplace_back(new test_moe_down_sum(type_a, 16, 8, 2048, 1, 512, true));
+        test_cases.emplace_back(new test_moe_down_sum(type_a, 8, 2, 67, 1, 256));
+        test_cases.emplace_back(new test_moe_down_sum(type_a, 16, 15, 33, 1, 256, true));
+        test_cases.emplace_back(new test_moe_down_sum(type_a, 16, 8, 2048, 3, 512));
         test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 260, 256, 8192, 1, 0.25f));
         test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 67, 63, 512, 1, -1.5f));
         test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 33, 33, 256, 1, 0.25f));
