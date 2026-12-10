@@ -975,7 +975,8 @@ def c_fit_print_json(h: Harness) -> None:
     """--fit-print json: one JSON object with the per-device model/context/compute/output figures, the context sizes
     and the build. The host model figure is split into model_resident and model_mapped_lazy: tensors that the loader
     reads lazily from the mapped file (per_layer_token_embd, here of a small generated gemma4 model with
-    --lazy-mode on) are counted in model_mapped_lazy only, and with --lazy-mode off they are resident."""
+    --lazy-mode on) are counted in model_mapped_lazy only, and with --lazy-mode off they are resident. With a draft
+    model every row gets a "draft" object, folded into its self."""
     check(h.archs_bin is not None, "--archs was not given")
     gen = h.dir / "gemma4"
     gen.mkdir()
@@ -1010,6 +1011,21 @@ def c_fit_print_json(h: Harness) -> None:
         check(int(v) <= d[k] <= int(v) + 1, f"device {k}: text {v}, json {d[k]}")
     for k, v in zip(("model", "context", "compute"), text[5:8]):
         check(int(v) <= j["host"][k] <= int(v) + 1, f"host {k}: text {v}, json {j['host'][k]}")
+    rows = j["devices"] + [j["host"]]
+    check(all("draft" not in r for r in rows), f"a draft object without speculative args: {rows}")
+
+    # a draft model (the same file): measured as --fit measures it, as a "draft" object folded into self
+    jd = fit_json(h, h.model, rpc + ["-md", str(h.model), "-ngld", "99"], "fit-rpc-draft-json")
+    rows_d = jd["devices"] + [jd["host"]]
+    print("with draft:", rows_d)
+    with_draft = [r for r in rows_d if "draft" in r]
+    check(len(with_draft) == len(rows_d), f"every row needs a draft object: {rows_d}")
+    check(sum(r["draft"]["model"] for r in rows_d) >= d["model"], f"the draft model's weights are missing: {rows_d}")
+    for r, r0 in zip(rows_d, rows):
+        dr = r["draft"]
+        for k in ("model", "context", "compute", "output", "self"):
+            check(isinstance(dr.get(k), int) and dr[k] >= 0, f"draft.{k}: {dr}")
+        check(r0["self"] + dr["self"] - 1 <= r["self"] <= r0["self"] + dr["self"] + 1, f"draft not folded into self: {r} vs {r0}")
 
 
 @case("known-gap-unreachable-worker-loads-locally")
