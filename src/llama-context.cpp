@@ -4204,6 +4204,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     for (const auto & [buft, size] : model.memory_breakdown_lazy()) {
         ret[buft].model_lazy += size;
     }
+    if (buf_h_nextn_dev) {
+        ret[ggml_backend_buffer_get_type(buf_h_nextn_dev.get())].output += ggml_backend_buffer_get_size(buf_h_nextn_dev.get());
+    }
     if (buf_output) {
         ret[ggml_backend_buffer_get_type(buf_output.get())].output += ggml_backend_buffer_get_size(buf_output.get());
     }
@@ -5247,6 +5250,23 @@ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_
 
 llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx) {
     return ctx->memory_breakdown();
+}
+
+size_t llama_mtp_h_nextn_dev_size(const struct llama_context * ctx, ggml_backend_dev_t * dev) {
+    if (dev) {
+        *dev = nullptr;
+    }
+    const auto & cparams = ctx->get_cparams();
+    const auto & model   = ctx->get_model();
+    // same choice as common_speculative_impl_draft_mtp: chained heads (or a shared KV) keep the rows on the host
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || model.hparams.n_layer_nextn > 1 || cparams.ctx_other != nullptr) {
+        return 0;
+    }
+    if (dev) {
+        *dev = model.dev_output();
+    }
+    // same shape as llama_context::h_nextn_dev_alloc() makes on the target (same n_batch and n_seq_max)
+    return ggml_row_size(GGML_TYPE_F32, model.hparams.n_embd_out()) * (cparams.n_batch + cparams.n_seq_max);
 }
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {

@@ -125,6 +125,23 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         }
     }
 
+    // an MTP draft makes its target keep the h_nextn rows on the output device (llama_set_embeddings_nextn_dev);
+    // the buffer is the target's, but only exists with the draft, so it is counted here as draft output
+    {
+        ggml_backend_dev_t dev_h = nullptr;
+        const size_t size_h = llama_mtp_h_nextn_dev_size(ctx, &dev_h);
+        if (size_h > 0) {
+            size_t ih = nd; // host unless the output device is one of the model devices
+            for (size_t i = 0; i < nd; i++) {
+                if (dev_h == llama_model_get_device(model, i)) {
+                    ih = i;
+                    break;
+                }
+            }
+            ret[ih].mb.output += size_h;
+        }
+    }
+
     {
         ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         if (cpu_dev == nullptr) {
@@ -374,7 +391,7 @@ static void common_params_fit_impl(
                 for (size_t id = 0; id < devs.size(); id++) {
                     if (devs_extra[je] == devs[id]) {
                         dmds_extra[id].mb.model   += measured[je].mb.model;
-                        dmds_extra[id].mb.context += measured[je].mb.context;
+                        dmds_extra[id].mb.context += measured[je].mb.context + measured[je].mb.output;
                         dmds_extra[id].mb.compute += measured[je].mb.compute;
                         break;
                     }

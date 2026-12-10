@@ -120,6 +120,11 @@ LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * m
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
+// for an MTP context: bytes of the h_nextn rows its target keeps on the target's output device for it
+// (llama_set_embeddings_nextn_dev, n_embd_out x (n_batch + n_seq_max) f32), and that device in *dev;
+// 0 when the draft reads host rows instead (more than one MTP layer) or ctx is not an MTP context
+LLAMA_API size_t llama_mtp_h_nextn_dev_size(const struct llama_context * ctx, ggml_backend_dev_t * dev);
+
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
 // the backend buffers that a state write of this memory would touch - empty caches report none
