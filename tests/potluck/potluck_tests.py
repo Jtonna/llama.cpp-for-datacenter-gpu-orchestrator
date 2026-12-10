@@ -873,7 +873,7 @@ def c_supports_op_batched(h: Harness) -> None:
 def c_set_tensor_delta(h: Harness) -> None:
     """Change 11: graph inputs go as SET_TENSOR_DELTA (GGML_RPC_DELTA_MIN_SIZE=0 so that every input of the small
     test model qualifies). Over several requests, which reuse and move the regions, patches are sent and the output
-    stays identical to the local run; with an 8 KiB cap (GGML_RPC_DELTA_MAX_BYTES) the regions are dropped on both
+    stays identical to the local run; with a 64-byte cap (GGML_RPC_DELTA_MAX_BYTES) the regions are dropped on both
     sides again and again and the output is still identical; with GGML_RPC_NO_DELTA=1 no delta is sent."""
     ref = reference(h)
     workers = [h.worker(name=f"worker{i}") for i in range(2)]
@@ -893,10 +893,10 @@ def c_set_tensor_delta(h: Harness) -> None:
     check(all(m.get(0, 0) > 0 for m in modes), f"no patch sent: modes per worker {modes}")
     print("SET_TENSOR_DELTA requests per worker:", deltas, "by mode:", modes)
 
-    # a cap of 8 KiB: the host drops all regions, on both sides, on almost every new region (BASE_DROP)
+    # a cap of 64 bytes, under the test model's total: the host drops all regions, on both sides, on every new region (BASE_DROP)
     proxies = [h.proxy(w) for w in workers]
     host = load_and_compare(h, [x.port for x in proxies], ref,
-                            {"GGML_RPC_DELTA_MIN_SIZE": "0", "GGML_RPC_DELTA_MAX_BYTES": "8192"}, name="host-tiny-cap")
+                            {"GGML_RPC_DELTA_MIN_SIZE": "0", "GGML_RPC_DELTA_MAX_BYTES": "64"}, name="host-tiny-cap")
     for n in (5, 23, 9):
         out = host.complete([1] + [300 + i for i in range(n - 1)], n_predict=4)
         check(out["tokens"] and len(out["tokens"]) == 4, f"tiny cap, prompt of {n} tokens: unexpected output {out}")
