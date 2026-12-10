@@ -11,6 +11,8 @@ The fork changes these things:
 5. **Qwen4: one tensor per device hop** (change 9, `potluck-llama-v0.4.1`). The hyper-connection norm runs on its layer's device.
 6. **One batched `SUPPORTS_OP` request per new graph** (change 10, `potluck-llama-v0.4.1`), not one per node.
 7. **Graph inputs sent to RPC workers as deltas** (change 11, `potluck-llama-v0.4.2`). Command 26 `SET_TENSOR_DELTA`, HELLO bit `1 << 4`; `GGML_RPC_NO_DELTA`, `GGML_RPC_DELTA_MIN_SIZE`, `GGML_RPC_DELTA_MAX_BYTES`.
+8. **`llama-fit-params --fit-print json`** (change 12, `potluck-llama-v0.4.3`), with the host's lazily read tensors counted apart.
+9. **Five more fused Vulkan ops for Qwen4 decode** (change 13, `potluck-llama-v0.4.3`): mat-vec + scale + silu, split swiglu in the second gate/up mat-vec, the shared expert's gate and add, the expert weighted sum, rms_norm + scale. `GGML_VK_DISABLE_FUSION_MAT_VEC_POST`, `_MAT_VEC_GLU`, `_MAT_VEC_GATE_ADD`, `_MOE_SUM`, `_RMS_NORM_SCALE` turn each off; `GGML_VK_PERF_LOGGER_SEQ` prints a graph dispatch by dispatch.
 
 Regression tests for these changes live in `tests/potluck/` (ctest label `potluck`), with compile-time checks of the RPC wire layout in `ggml/src/ggml-rpc/ggml-rpc.cpp`; the workflow `potluck tests` runs them on every push to `potluck` and `sync/**`.
 
