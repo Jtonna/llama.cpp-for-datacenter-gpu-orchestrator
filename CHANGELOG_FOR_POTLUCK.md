@@ -99,6 +99,19 @@ This file has two parts: the change log (what and why, oldest change first), the
 - **Compatibility:** Vulkan backend only; no RPC change (protocol 11.0.0, 101 operations), so workers of this build and the `potluck-llama-v0.4.0` host speak the same protocol.
 - **Checked:** see the build record of 2026-12-10 (fork tests on the OMEN, Vulkan build). Speed on the PS5s: to be measured by A/B.
 
+## 9. Qwen4: one tensor per device hop instead of two (2026-12-10, `c96a1e243`)
+
+Made on `potluck` at `cd0148a68`, next to change 8 (a separate branch); the two touch different files.
+
+- **What Potluck needed:** less time per hop for Qwen4 split across the PS5 workers. On 2026-12-10, with three PS5 workers and a CUDA host, the hidden state crossed every device boundary as two f32 tensors, each fetched by the host with its own blocking `GET_TENSOR` and sent on with its own `SET_TENSOR`. The second fetch cost 0.6-1.0 ms per hop in decode (about 2.3 ms of a 27-28 ms token) and, with its `SET`, about 260 ms per hop of a 2.7 s 512-token prefill ubatch.
+- **What stock llama.cpp did:** each Qwen4 hyper-connection mixer starts with a plain `rms_norm` of the residual (no weight), then multiplies by the norm weight. The scheduler places an op by its weights; the plain norm has none, so it went to the previous op's device, which is the previous layer's. The split fell between the norm and its multiply, and the next device needed both the norm output and the residual (which the layer adds back at the end). Upstream already handles this for other models: a tensor named `norm` is pinned to its layer's device (`graph_get_cb` in `llama-context.cpp`), and `build_norm` uses that name. The Qwen4 mixer and its PLE norms do not go through `build_norm` and never used the name.
+- **What the fork changed:** `src/models/qwen4exp.cpp` names those plain norms `norm` with their layer, so they run on the layer's own device and only the residual crosses the boundary. The receiving GPU can now fuse the norm with its multiply. No ggml, scheduler or RPC change.
+- **Exactness:** the same ops on the same data; only the device of one norm per boundary changes. Between two PS5s that is the same Vulkan code. At the last PS5-to-host hop the norm moves from Vulkan to CUDA, so logits can differ by float rounding order, as with any change of split.
+- **How Potluck uses it:** nothing to set. It applies when all layers are offloaded (Potluck uses `--n-gpu-layers 999`) and to any batch under 32 tokens. Only the host program's graph changes; workers are not affected.
+- **Compatibility:** no RPC change (protocol 11.0.0, 101 operations). Workers of `potluck-llama-v0.4.0` and of this build speak the same protocol; Potluck still requires host and workers of one load from the same build.
+- **Tests:** no new `tests/potluck` test. The change is in `src/models/`, outside the fork's own files listed for tests. Checking it needs a split across at least two devices: the scheduler debug output (`GGML_SCHED_DEBUG=2`) or the RPC trace should show one input per boundary, not two.
+- **Checked:** see the build record of 2026-12-10 (fork tests on the OMEN, CUDA build). Speed and output on the PS5s: to be measured by A/B.
+
 ## Measured results
 
 These are measurements on the fork's authors' own cluster and network, not general benchmarks. Other hardware or networks will give different numbers.

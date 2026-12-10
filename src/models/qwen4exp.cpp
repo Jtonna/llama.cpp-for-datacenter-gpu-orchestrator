@@ -372,7 +372,10 @@ llama_model_qwen4exp::graph::build_hc_mix(
 
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
     // the converter folded each gamma to (1 + w)
-    ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
+    // "norm" puts the rms_norm on the device of layer il, so only x crosses a device boundary (see graph_get_cb)
+    ggml_tensor * xn = ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps);
+    cb(xn, "norm", il);
+    xn = ggml_mul(ctx0, xn, w_norm);
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     cb(xn, "hc_norm", il);
 
@@ -1457,7 +1460,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     // both norms group over one hc stream, with a [n_embd, hc] weight
     auto grouped_norm = [&](ggml_tensor * x, ggml_tensor * w) {
         ggml_tensor * t = ggml_reshape_3d(ctx0, x, n_embd, hc, n_tokens);
-        return ggml_mul(ctx0, ggml_rms_norm(ctx0, t, hparams.f_norm_rms_eps), w);
+        t = ggml_rms_norm(ctx0, t, hparams.f_norm_rms_eps);
+        cb(t, "norm", il);
+        return ggml_mul(ctx0, t, w);
     };
 
     key = grouped_norm(key, model.layers[il].ple_norm_key);
