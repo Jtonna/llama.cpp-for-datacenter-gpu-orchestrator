@@ -17037,10 +17037,42 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         std::vector<uint64_t> timestamps(cgraph->n_nodes + 1);
         VK_CHECK(ctx->device->device.getQueryPoolResults(ctx->query_pool, 0, ctx->query_idx, (cgraph->n_nodes + 1)*sizeof(uint64_t), timestamps.data(), sizeof(uint64_t), vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait), "get timestamp results", ctx->device);
         if (!vk_perf_logger_concurrent) {
+            // GGML_VK_PERF_LOGGER_SEQ=N: also print every Nth graph op by op, in dispatch order
+            static const int seq_every = getenv("GGML_VK_PERF_LOGGER_SEQ") ? std::max(1, atoi(getenv("GGML_VK_PERF_LOGGER_SEQ"))) : 0;
+            static int seq_graph = 0;
+            const bool seq = seq_every > 0 && (seq_graph++ % seq_every) == 0;
+            if (seq) {
+                fprintf(stderr, "VKSEQ graph %d n_nodes %d dispatches %d\n", seq_graph - 1, cgraph->n_nodes, ctx->query_idx - 1);
+                // the whole node list with source node indices (-1: a leaf), to read fusion patterns from
+                std::unordered_map<const ggml_tensor *, int> node_idx;
+                for (int n = 0; n < cgraph->n_nodes; n++) {
+                    node_idx[cgraph->nodes[n]] = n;
+                }
+                for (int n = 0; n < cgraph->n_nodes; n++) {
+                    const ggml_tensor * t = cgraph->nodes[n];
+                    std::string srcs;
+                    for (int s = 0; s < GGML_MAX_SRC && t->src[s]; s++) {
+                        auto it = node_idx.find(t->src[s]);
+                        srcs += " " + (it == node_idx.end() ? std::string("L:") + t->src[s]->name : std::to_string(it->second));
+                    }
+                    fprintf(stderr, "VKNODE %4d %s [%s] %s(%d,%d,%d,%d) uses %d <-%s\n", n, ggml_op_desc(t), t->name, ggml_type_name(t->type),
+                        (int)t->ne[0], (int)t->ne[1], (int)t->ne[2], (int)t->ne[3], ggml_node_get_use_count(cgraph, n), srcs.c_str());
+                }
+            }
             // Log each op separately
             for (int i = 1; i < ctx->query_idx; i++) {
                 auto node = ctx->query_nodes[i];
                 auto name = ctx->query_fusion_names[i];
+                if (seq) {
+                    const ggml_tensor * s0 = node->src[0];
+                    const ggml_tensor * s1 = node->src[1];
+                    fprintf(stderr, "VKSEQ %4d %7.2f us %s%s%s [%s] dst(%d,%d,%d,%d) s0 %s(%d,%d,%d,%d) s1 %s(%d,%d,%d,%d)\n", i,
+                        double(timestamps[i] - timestamps[i-1]) * ctx->device->properties.limits.timestampPeriod / 1000.0,
+                        name ? name : "", name ? " " : "", ggml_op_desc(node), node->name,
+                        (int)node->ne[0], (int)node->ne[1], (int)node->ne[2], (int)node->ne[3],
+                        s0 ? ggml_type_name(s0->type) : "-", s0 ? (int)s0->ne[0] : 0, s0 ? (int)s0->ne[1] : 0, s0 ? (int)s0->ne[2] : 0, s0 ? (int)s0->ne[3] : 0,
+                        s1 ? ggml_type_name(s1->type) : "-", s1 ? (int)s1->ne[0] : 0, s1 ? (int)s1->ne[1] : 0, s1 ? (int)s1->ne[2] : 0, s1 ? (int)s1->ne[3] : 0);
+                }
                 ctx->perf_logger->log_timing(node, name, uint64_t((timestamps[i] - timestamps[i-1]) * ctx->device->properties.limits.timestampPeriod));
             }
         } else {
