@@ -4201,6 +4201,12 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     for (const auto & [buft, size] : model.memory_breakdown()) {
         ret[buft].model += size;
     }
+    for (const auto & [buft, size] : model.memory_breakdown_lazy()) {
+        ret[buft].model_lazy += size;
+    }
+    if (buf_output) {
+        ret[ggml_backend_buffer_get_type(buf_output.get())].output += ggml_backend_buffer_get_size(buf_output.get());
+    }
     if (memory) {
         for (const auto & [buft, size] : memory->memory_breakdown()) {
             ret[buft].context += size;

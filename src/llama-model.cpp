@@ -34,6 +34,7 @@
 #include <cfloat>
 #include <cstdint>
 #include <cstdlib>
+#include <set>
 #include <cstring>
 #include <cmath>
 #include <functional>
@@ -1491,6 +1492,9 @@ struct llama_model::impl {
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
+    // contexts of tensors that are read lazily (see llama_model_loader::lazy_read)
+    std::set<const ggml_context *> lazy_ctxs;
+
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
 
@@ -2138,6 +2142,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             buf_ptrs.emplace_back(buf.get());
         }
 
+        if (ctx_key.lazy) {
+            pimpl->lazy_ctxs.insert(ctx);
+        }
         pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
 
         ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
@@ -2692,8 +2699,19 @@ bool llama_model::no_host() const {
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
+    return memory_breakdown_impl(false);
+}
+
+std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown_lazy() const {
+    return memory_breakdown_impl(true);
+}
+
+std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown_impl(bool lazy_only) const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
     for (const auto & [ctx, bufs] : pimpl->ctxs_bufs) {
+        if (lazy_only && pimpl->lazy_ctxs.count(ctx.get()) == 0) {
+            continue;
+        }
         if (no_alloc()) {
             GGML_ASSERT(bufs.size() == 1);
             ggml_backend_buffer_t buf = bufs[0].get();

@@ -1,5 +1,6 @@
 # Regression tests for the Potluck fork's own changes (CHANGELOG_FOR_POTLUCK.md, Part 2, "Tests").
-# Run only these: ctest -L potluck. They need python3 with numpy (for gguf-py), llama-server and ggml-rpc-server.
+# Run only these: ctest -L potluck. They need python3 with numpy (for gguf-py), llama-server, ggml-rpc-server,
+# llama-fit-params and test-llama-archs.
 
 add_library(potluck-seek-stall MODULE seek-stall.c)
 target_link_libraries(potluck-seek-stall PRIVATE ${CMAKE_DL_LIBS})
@@ -9,6 +10,8 @@ set(POTLUCK_TEST_CMD
     --server     $<TARGET_FILE:llama-server>
     --rpc-server $<TARGET_FILE:ggml-rpc-server>
     --seek-stall $<TARGET_FILE:potluck-seek-stall>
+    --fit-params $<TARGET_FILE:llama-fit-params>
+    --archs      $<TARGET_FILE:test-llama-archs>
     --work       ${CMAKE_CURRENT_BINARY_DIR}/work)
 
 function(potluck_test name)
@@ -44,4 +47,5 @@ potluck_test(file-load-timeout)
 potluck_test(file-load-digest)
 potluck_test(rpc-supports-op-batched)
 potluck_test(set-tensor-delta)
+potluck_test(fit-print-json)
 potluck_test(known-gap-unreachable-worker-loads-locally)

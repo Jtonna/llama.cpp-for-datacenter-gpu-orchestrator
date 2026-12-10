@@ -95,6 +95,10 @@ struct llama_memory_breakdown_data {
     size_t context = 0; // memory allocated for the context
     size_t compute = 0; // memory allocated for temporary compute buffers
 
+    // not in total(): model_lazy is part of model, output is reported only
+    size_t model_lazy = 0; // part of model mapped from the file and read on demand, not resident
+    size_t output     = 0; // graph output buffer (logits, embeddings)
+
     size_t total() const {
         return model + context + compute;
     }

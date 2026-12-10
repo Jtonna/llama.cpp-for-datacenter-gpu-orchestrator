@@ -129,6 +129,8 @@ class Harness:
         self.server_bin = args.server
         self.rpc_bin = args.rpc_server
         self.seek_stall = args.seek_stall
+        self.fit_bin = args.fit_params
+        self.archs_bin = args.archs
         self.root = Path(args.work).resolve()
         self.dir = self.root / case
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -927,6 +929,89 @@ def c_set_tensor_delta(h: Harness) -> None:
     check(0 < sent_delta < sent_full, f"tensor data bytes for one request: delta {sent_delta}, full {sent_full}")
 
 
+def run_fit(h: Harness, model: Path, args: list[str], name: str, env: dict[str, str] | None = None) -> str:
+    """Runs llama-fit-params --fit off with the given arguments and returns its stdout; stderr goes to a log."""
+    check(h.fit_bin is not None, "--fit-params was not given")
+    argv = [h.fit_bin, "-m", str(model), "-c", "256", "-np", "1", "-t", "2", "--fit", "off"] + args
+    log = h.logpath(name)
+    full_env = {k: v for k, v in os.environ.items() if k not in Proc.SCRUB}
+    full_env.update(env or {})
+    with open(log, "wb") as err:
+        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=err, env=full_env, timeout=300)
+    check(p.returncode == 0, f"{' '.join(argv)} exited {p.returncode}, see {log}:\n{log.read_text(errors='replace')[-3000:]}")
+    return p.stdout.decode()
+
+
+def fit_json(h: Harness, model: Path, args: list[str], name: str) -> dict:
+    out = run_fit(h, model, ["--fit-print", "json"] + args, name)
+    lines = [ln for ln in out.splitlines() if ln.strip()]
+    check(len(lines) == 1, f"--fit-print json printed {len(lines)} lines, expected one JSON object:\n{out}")
+    j = json.loads(lines[0])
+    check(j.get("schema") == "potluck-fit/1" and j.get("unit") == "MiB", f"schema/unit: {j}")
+    check(isinstance(j.get("build"), dict) and j["build"].get("commit"), f"no build commit: {j.get('build')}")
+    for k in ("n_ctx", "n_ctx_train", "n_batch", "n_ubatch", "n_seq_max", "type_k", "type_v", "flash_attn", "devices", "host"):
+        check(k in j, f"no '{k}' in {j}")
+    check(j["n_ctx"] == 256 and j["n_seq_max"] == 1, f"n_ctx {j['n_ctx']}, n_seq_max {j['n_seq_max']}")
+    host = j["host"]
+    for k in ("model", "model_resident", "model_mapped_lazy", "context", "compute", "output", "self"):
+        check(isinstance(host.get(k), int) and host[k] >= 0, f"host.{k}: {host}")
+    # each field is rounded up on its own, so the parts may exceed the whole by one MiB
+    check(0 <= host["model_resident"] + host["model_mapped_lazy"] - host["model"] <= 1, f"host model split: {host}")
+    check(host["output"] >= 1, f"the output buffer is missing: {host}")
+    return j
+
+
+def tensor_bytes(model: Path, name: str) -> int:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "gguf-py"))
+    import gguf  # noqa: E402
+    for t in gguf.GGUFReader(str(model)).tensors:
+        if t.name == name:
+            return int(t.n_bytes)
+    raise TestFailure(f"no tensor {name} in {model}")
+
+
+@case("fit-print-json")
+def c_fit_print_json(h: Harness) -> None:
+    """--fit-print json: one JSON object with the per-device model/context/compute/output figures, the context sizes
+    and the build. The host model figure is split into model_resident and model_mapped_lazy: tensors that the loader
+    reads lazily from the mapped file (per_layer_token_embd, here of a small generated gemma4 model with
+    --lazy-mode on) are counted in model_mapped_lazy only, and with --lazy-mode off they are resident."""
+    check(h.archs_bin is not None, "--archs was not given")
+    gen = h.dir / "gemma4"
+    gen.mkdir()
+    subprocess.run([h.archs_bin, "-a", "^gemma4$", "-o", str(gen)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+    g4 = gen / "gemma4-dense.gguf"
+    check(g4.is_file(), f"test-llama-archs did not write {g4}: {list(gen.iterdir())}")
+    ple = tensor_bytes(g4, "per_layer_token_embd.weight")
+    ple_mib = (ple + MiB - 1) // MiB
+
+    lazy_on = fit_json(h, g4, ["-lzm", "on"], "fit-gemma4-lazy-on")
+    lazy_off = fit_json(h, g4, ["-lzm", "off"], "fit-gemma4-lazy-off")
+    print("lazy on :", lazy_on["host"])
+    print("lazy off:", lazy_off["host"])
+    check(lazy_on["host"]["model_mapped_lazy"] == ple_mib, f"lazy on: model_mapped_lazy {lazy_on['host']['model_mapped_lazy']}, expected {ple_mib} ({ple} bytes)")
+    check(lazy_off["host"]["model_mapped_lazy"] == 0, f"lazy off: model_mapped_lazy {lazy_off['host']['model_mapped_lazy']}")
+    check(lazy_on["host"]["model"] == lazy_off["host"]["model"], f"the host model total changed with the lazy mode: {lazy_on['host']} / {lazy_off['host']}")
+    check(lazy_off["host"]["self"] - lazy_on["host"]["self"] >= ple_mib - 1, f"lazy bytes are still counted as resident: {lazy_on['host']} / {lazy_off['host']}")
+
+    # one RPC worker: a device row, and the same figures as the text form (which rounds down)
+    w = h.worker()
+    rpc = ["--rpc", f"127.0.0.1:{w.port}", "-ngl", "99"]
+    j = fit_json(h, h.model, rpc, "fit-rpc-json")
+    print("devices:", j["devices"])
+    check(len(j["devices"]) == 1, f"devices: {j['devices']}")
+    d = j["devices"][0]
+    check(d["index"] == 0 and d["backend"] == "RPC" and d["kind"] == "gpu", f"device: {d}")
+    check(d["model"] > 50 and d["context"] > 0 and d["compute"] > 0, f"device figures: {d}")
+    check(j["host"]["model_mapped_lazy"] == 0, f"llama model has no lazy tensor: {j['host']}")
+    text = run_fit(h, h.model, ["--fit-print", "on"] + rpc, "fit-rpc-text").split()
+    check(len(text) == 8 and text[0] == d["name"] and text[4] == "Host", f"text form changed: {text}")
+    for k, v in zip(("model", "context", "compute"), text[1:4]):
+        check(int(v) <= d[k] <= int(v) + 1, f"device {k}: text {v}, json {d[k]}")
+    for k, v in zip(("model", "context", "compute"), text[5:8]):
+        check(int(v) <= j["host"][k] <= int(v) + 1, f"host {k}: text {v}, json {j['host'][k]}")
+
+
 @case("known-gap-unreachable-worker-loads-locally")
 def c_known_gap(h: Harness) -> None:
     """KNOWN GAP, recorded and not endorsed: with LLAMA_RPC_FILE_LOAD=required, an unreachable worker endpoint does
@@ -957,6 +1042,8 @@ def main() -> int:
     ap.add_argument("--server", required=True)
     ap.add_argument("--rpc-server", required=True)
     ap.add_argument("--seek-stall", required=True)
+    ap.add_argument("--fit-params", default=None)
+    ap.add_argument("--archs", default=None)
     ap.add_argument("--work", required=True)
     ap.add_argument("case", choices=sorted(CASES))
     args = ap.parse_args()

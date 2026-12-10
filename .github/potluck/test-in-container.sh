@@ -81,7 +81,7 @@ cmake -S /src -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -D
   -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_USE_PREBUILT_UI=OFF \
   >/out/build.log 2>&1 || { note "FAILED: cmake configure (see build.log)"; finish 1; }
 targets=()
-[ "${POTLUCK_ONLY:-0}" = 1 ] && targets=(--target llama-server ggml-rpc-server potluck-seek-stall)
+[ "${POTLUCK_ONLY:-0}" = 1 ] && targets=(--target llama-server ggml-rpc-server potluck-seek-stall llama-fit-params test-llama-archs)
 nice -n "$BUILD_NICE" cmake --build /build -j "$JOBS" "${targets[@]}" >>/out/build.log 2>&1 \
   || { tail -50 /out/build.log; note "FAILED: build (see build.log)"; finish 1; }
 t_build=$(date +%s)

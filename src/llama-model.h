@@ -1039,6 +1039,9 @@ struct llama_model {
     bool no_host()  const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+    // the part of memory_breakdown() in tensors that are read lazily from the mapped file
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown_lazy() const;
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown_impl(bool lazy_only) const;
 
     // total number of parameters in the model
     uint64_t n_elements() const;

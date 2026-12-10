@@ -1,5 +1,6 @@
 #include "fit.h"
 
+#include "build-info.h"
 #include "common.h"
 #include "json.h"
 #include "llama-cpp.h"
@@ -55,6 +56,14 @@ private:
     ggml_log_level min_level;
 };
 
+// context sizes as the measured context resolved them, for --fit-print json
+struct common_fit_ctx_info {
+    uint32_t n_ctx     = 0;
+    uint32_t n_batch   = 0;
+    uint32_t n_ubatch  = 0;
+    uint32_t n_seq_max = 0;
+};
+
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -64,7 +73,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        common_fit_ctx_info * ctx_info = nullptr) {
     common_fit_log_scope log_scope(log_level);
 
     llama_model_params mparams_copy = *mparams;
@@ -89,9 +99,11 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 
     for (const auto & [buft, mb] : memory_breakdown) {
         if (ggml_backend_buft_is_host(buft)) {
-            ret.back().mb.model   += mb.model;
-            ret.back().mb.context += mb.context;
-            ret.back().mb.compute += mb.compute;
+            ret.back().mb.model      += mb.model;
+            ret.back().mb.context    += mb.context;
+            ret.back().mb.compute    += mb.compute;
+            ret.back().mb.model_lazy += mb.model_lazy;
+            ret.back().mb.output     += mb.output;
             continue;
         }
 
@@ -101,9 +113,11 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         }
         for (size_t i = 0; i < nd; i++) {
             if (dev == llama_model_get_device(model, i)) {
-                ret[i].mb.model   += mb.model;
-                ret[i].mb.context += mb.context;
-                ret[i].mb.compute += mb.compute;
+                ret[i].mb.model      += mb.model;
+                ret[i].mb.context    += mb.context;
+                ret[i].mb.compute    += mb.compute;
+                ret[i].mb.model_lazy += mb.model_lazy;
+                ret[i].mb.output     += mb.output;
                 break;
             }
         }
@@ -157,6 +171,13 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     hp_ngl_skip    = mparams->load_mtp ? 0 : llama_model_n_layer_nextn(model);
     hp_n_ctx_train = llama_model_n_ctx_train(model);
     hp_n_expert    = llama_model_n_expert(model);
+
+    if (ctx_info) {
+        ctx_info->n_ctx     = llama_n_ctx(ctx);
+        ctx_info->n_batch   = llama_n_batch(ctx);
+        ctx_info->n_ubatch  = llama_n_ubatch(ctx);
+        ctx_info->n_seq_max = llama_n_seq_max(ctx);
+    }
 
     common_memory_breakdown_print(ctx);
 
@@ -1199,18 +1220,89 @@ void common_memory_breakdown_print(const struct llama_context * ctx) {
     }));
 }
 
+static const char * common_fit_dev_kind(ggml_backend_dev_t dev) {
+    switch (ggml_backend_dev_type(dev)) {
+        case GGML_BACKEND_DEVICE_TYPE_CPU:   return "cpu";
+        case GGML_BACKEND_DEVICE_TYPE_GPU:   return "gpu";
+        case GGML_BACKEND_DEVICE_TYPE_IGPU:  return "igpu";
+        case GGML_BACKEND_DEVICE_TYPE_ACCEL: return "accel";
+        case GGML_BACKEND_DEVICE_TYPE_META:  return "meta";
+    }
+    return "unknown";
+}
+
+// bytes to MiB, rounded up so that a sum of fields never under-counts
+static uint64_t common_fit_mib_ceil(size_t n) {
+    constexpr size_t MiB = 1024 * 1024;
+    return (n + MiB - 1) / MiB;
+}
+
 void common_fit_print(
         const std::vector<std::string> & paths_model,
         llama_model_params * mparams,
-        llama_context_params * cparams) {
+        llama_context_params * cparams,
+        bool json) {
     std::vector<ggml_backend_dev_t> devs;
     uint32_t hp_ngl = 0; // hparams.n_gpu_layers
     uint32_t hp_nsk = 0; // number of skipped NextN layers, counted by the model loader but not by hp_ngl
     uint32_t hp_nct = 0; // hparams.n_ctx_train
     uint32_t hp_nex = 0; // hparams.n_expert
+    common_fit_ctx_info ctx_info;
 
-    auto dmd = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, GGML_LOG_LEVEL_ERROR);
+    auto dmd = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, GGML_LOG_LEVEL_ERROR, &ctx_info);
     GGML_ASSERT(dmd.size() == devs.size() + 1);
+
+    if (json) {
+        common_json j_devs = common_json::array();
+        for (size_t id = 0; id < devs.size(); id++) {
+            const llama_memory_breakdown_data & mb = dmd[id].mb;
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(devs[id]);
+            j_devs.push_back({
+                {"index",       id},
+                {"name",        ggml_backend_dev_name(devs[id])},
+                {"description", ggml_backend_dev_description(devs[id])},
+                {"kind",        common_fit_dev_kind(devs[id])},
+                {"backend",     reg ? ggml_backend_reg_name(reg) : ""},
+                {"model",       common_fit_mib_ceil(mb.model)},
+                {"context",     common_fit_mib_ceil(mb.context)},
+                {"compute",     common_fit_mib_ceil(mb.compute)},
+                {"output",      common_fit_mib_ceil(mb.output)},
+                {"self",        common_fit_mib_ceil(mb.model + mb.context + mb.compute + mb.output)},
+            });
+        }
+
+        const llama_memory_breakdown_data & mbh = dmd.back().mb;
+        const size_t resident = mbh.model - mbh.model_lazy;
+        const common_json j_host = {
+            {"name",              "Host"},
+            {"model",             common_fit_mib_ceil(mbh.model)},
+            {"model_resident",    common_fit_mib_ceil(resident)},
+            {"model_mapped_lazy", common_fit_mib_ceil(mbh.model_lazy)},
+            {"context",           common_fit_mib_ceil(mbh.context)},
+            {"compute",           common_fit_mib_ceil(mbh.compute)},
+            {"output",            common_fit_mib_ceil(mbh.output)},
+            {"self",              common_fit_mib_ceil(resident + mbh.context + mbh.compute + mbh.output)},
+        };
+
+        const common_json out = {
+            {"schema",      "potluck-fit/1"},
+            {"build",       {{"commit", llama_commit()}, {"number", llama_build_number()}}},
+            {"unit",        "MiB"},
+            {"n_ctx",       ctx_info.n_ctx},
+            {"n_ctx_train", hp_nct},
+            {"n_batch",     ctx_info.n_batch},
+            {"n_ubatch",    ctx_info.n_ubatch},
+            {"n_seq_max",   ctx_info.n_seq_max},
+            {"type_k",      ggml_type_name(cparams->type_k)},
+            {"type_v",      ggml_type_name(cparams->type_v)},
+            {"flash_attn",  llama_flash_attn_type_name(cparams->flash_attn_type)},
+            {"devices",     j_devs},
+            {"host",        j_host},
+        };
+        printf("%s\n", out.dump().c_str());
+        fflush(stdout);
+        return;
+    }
 
     for (size_t id = 0; id < devs.size(); id++) {
         printf("%s ",  ggml_backend_dev_name(devs[id]));

@@ -67,10 +67,19 @@ int llama_fit_params(int argc, char ** argv) {
         }
         printf("%s\n", any_tbo ? "\"" : "");
     } else {
-        LOG_INF("%s: printing estimated memory in MiB to stdout (device, model, context, compute) ...\n", __func__);
+        if (params.fit_params_print_json) {
+            LOG_INF("%s: printing estimated memory to stdout as JSON ...\n", __func__);
+        } else {
+            LOG_INF("%s: printing estimated memory in MiB to stdout (device, model, context, compute) ...\n", __func__);
+        }
         common_log_flush(common_log_main());
 
-        common_fit_print(params.model.get_paths(), &mparams, &cparams);
+        try {
+            common_fit_print(params.model.get_paths(), &mparams, &cparams, params.fit_params_print_json);
+        } catch (const std::exception & e) {
+            LOG_ERR("%s: %s\n", __func__, e.what());
+            return 1;
+        }
     }
 
     return 0;

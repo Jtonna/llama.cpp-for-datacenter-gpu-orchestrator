@@ -2887,13 +2887,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_FIT"));
     add_opt(common_arg(
-        { "-fitp", "--fit-print" }, "[on|off]",
-        string_format("print the estimated required memory ('on' or 'off', default: '%s')", params.fit_params_print ? "on" : "off"),
+        { "-fitp", "--fit-print" }, "[on|off|json]",
+        string_format("print the estimated required memory ('on', 'off' or 'json', default: '%s')", params.fit_params_print ? "on" : "off"),
         [](common_params & params, const std::string & value) {
-            if (is_truthy(value)) {
-                params.fit_params_print = true;
+            if (value == "json") {
+                params.fit_params_print      = true;
+                params.fit_params_print_json = true;
+            } else if (is_truthy(value)) {
+                params.fit_params_print      = true;
+                params.fit_params_print_json = false;
             } else if (is_falsey(value)) {
-                params.fit_params_print = false;
+                params.fit_params_print      = false;
+                params.fit_params_print_json = false;
             } else {
                 throw std::runtime_error(
                     string_format("error: unknown value for --fit-print: '%s'\n", value.c_str()));
