@@ -154,7 +154,8 @@ enum rpc_dispatcher_flags : uint8_t {
     // plain request, which these servers still accept; to second-version servers new clients send the plain request.
     RPC_DISPATCHER_FLAGS_FILE_LOAD_TOTALS = 1 << 5,
     // fork extension: the server accepts RPC_CMD_SET_TENSOR_DELTA. It keeps the last payload of each delta region
-    // and writes the whole region to the device on every delta, so the device memory may be reused in between
+    // and writes the whole region to the device on every delta, so the device memory may be reused in between.
+    // Bits 5-7 are taken, so this one sits lower; the -Wswitch duplicate-case guard below catches an upstream collision
     RPC_DISPATCHER_FLAGS_SET_TENSOR_DELTA = 1 << 4,
     // fork extension, first version: never set any more, but reserved so that upstream cannot reuse the bit
     RPC_DISPATCHER_FLAGS_FORK_V1_RESERVED = 1 << 7,
@@ -408,6 +409,8 @@ static_assert(RPC_CMD_SET_TENSOR_DELTA == RPC_CMD_SUPPORTS_OP + 3 && RPC_CMD_SET
               "RPC_CMD_SET_TENSOR_DELTA must directly follow RPC_CMD_FILE_IDENTITY");
 static_assert(RPC_CMD_NONE == RPC_CMD_SET_TENSOR_DELTA + 1 && RPC_CMD_COUNT == RPC_CMD_NONE + 1,
               "a command was added after the fork commands: upstream commands go before them");
+static_assert(sizeof(rpc_msg_set_tensor_delta_req) == sizeof(rpc_tensor) + 2*8 + 2*4 && sizeof(rpc_delta_run) == 16,
+              "SET_TENSOR_DELTA request layout changed");
 static_assert(sizeof(rpc_msg_hello_rsp) == 4 + RPC_CONN_CAPS_SIZE && offsetof(rpc_msg_hello_rsp, flags) == 3,
               "HELLO response layout changed: the fork flags live in its flags byte");
 static_assert(sizeof(rpc_msg_set_tensor_file_req) == sizeof(rpc_tensor) + 4*sizeof(uint64_t) + sizeof(uint32_t), "SET_TENSOR_FILE request layout");
@@ -1262,7 +1265,9 @@ static bool rpc_set_tensor_from_cache(rpc_dispatcher & dispatcher, const ggml_te
 // previous token's bytes. SET_TENSOR_DELTA sends only the changed 64-byte blocks; the server patches its copy of
 // the region and writes the whole region to the device, so device memory reused by other graphs does not matter.
 // GGML_RPC_NO_DELTA=1 turns it off; GGML_RPC_DELTA_MIN_SIZE=<bytes> moves the size threshold (the tests use 0).
-// Each side keeps at most RPC_DELTA_MAX_BYTES of regions.
+// Each side keeps at most RPC_DELTA_MAX_BYTES of regions; GGML_RPC_DELTA_MAX_BYTES=<bytes> lowers the host's cap
+// (the tests use a tiny one to drop the regions often). The worker refuses regions over RPC_DELTA_MAX_SIZE and
+// more than RPC_DELTA_MAX_BYTES in all.
 static constexpr size_t   RPC_DELTA_MAX_SIZE  = 1024*1024;
 static constexpr size_t   RPC_DELTA_MAX_BYTES = 32*1024*1024;
 static constexpr size_t   RPC_DELTA_BLOCK     = 64;
@@ -1274,6 +1279,14 @@ static bool rpc_delta_enabled() {
         return !(e != nullptr && atoi(e) != 0);
     }();
     return enabled;
+}
+
+static size_t rpc_delta_max_bytes() {
+    static const size_t max_bytes = [] {
+        const char * e = getenv("GGML_RPC_DELTA_MAX_BYTES");
+        return e != nullptr ? std::min((size_t) strtoull(e, nullptr, 10), RPC_DELTA_MAX_BYTES) : RPC_DELTA_MAX_BYTES;
+    }();
+    return max_bytes;
 }
 
 static size_t rpc_delta_min_size() {
@@ -1315,13 +1328,14 @@ static bool rpc_set_tensor_delta(rpc_dispatcher & dispatcher, const ggml_tensor 
     std::vector<rpc_delta_run> runs;
     size_t         n_changed = 0;
     rpc_delta_mode mode      = RPC_DELTA_BASE;
+    // held until the request is queued: the worker must see the requests in the order of the host's copies
+    std::lock_guard<std::mutex> lock(dispatcher.delta_mutex);
     {
-        std::lock_guard<std::mutex> lock(dispatcher.delta_mutex);
         const auto key = std::make_tuple(wire.buffer, wire.data + offset, (uint64_t) size);
         auto it = dispatcher.delta_regions.find(key);
         if (it == dispatcher.delta_regions.end()) {
             // stale regions pile up as graphs move their inputs: start over, on both sides, past the bound
-            if (dispatcher.delta_bytes + size > RPC_DELTA_MAX_BYTES) {
+            if (dispatcher.delta_bytes + size > rpc_delta_max_bytes()) {
                 dispatcher.delta_regions.clear();
                 dispatcher.delta_bytes = 0;
                 mode = RPC_DELTA_BASE_DROP;
@@ -1930,16 +1944,15 @@ void rpc_dispatcher::free_buffer(uint64_t remote_ptr) {
         std::lock_guard<std::mutex> lock(graph_mutex);
         graph_uids.clear();
     }
-    {
-        // the server drops the delta regions of a freed buffer too
-        std::lock_guard<std::mutex> lock(delta_mutex);
-        for (auto it = delta_regions.begin(); it != delta_regions.end(); ) {
-            if (std::get<0>(it->first) == remote_ptr) {
-                delta_bytes -= it->second.size();
-                it = delta_regions.erase(it);
-            } else {
-                ++it;
-            }
+    // the server drops the delta regions of a freed buffer too; the lock is held over FREE_BUFFER (the dispatcher
+    // thread never takes it), so no delta for the buffer can be queued on the other side of it
+    std::lock_guard<std::mutex> lock(delta_mutex);
+    for (auto it = delta_regions.begin(); it != delta_regions.end(); ) {
+        if (std::get<0>(it->first) == remote_ptr) {
+            delta_bytes -= it->second.size();
+            it = delta_regions.erase(it);
+        } else {
+            ++it;
         }
     }
     call<RPC_CMD_FREE_BUFFER>({ remote_ptr });
@@ -2285,6 +2298,7 @@ private:
     std::vector<uint8_t> set_tensor_buf;
     // SET_TENSOR_DELTA: last payload per (buffer, device address, size), see rpc_set_tensor_delta
     std::map<std::tuple<ggml_backend_buffer_t, uint64_t, uint64_t>, std::vector<uint8_t>> delta_regions;
+    size_t delta_bytes = 0;
     ggml_context_ptr req_ctx;
 };
 
@@ -2515,7 +2529,12 @@ bool rpc_server::free_buffer(const rpc_msg_free_buffer_req & request) {
         }
     }
     for (auto it = delta_regions.begin(); it != delta_regions.end(); ) {
-        it = std::get<0>(it->first) == buffer ? delta_regions.erase(it) : std::next(it);
+        if (std::get<0>(it->first) == buffer) {
+            delta_bytes -= it->second.size();
+            it = delta_regions.erase(it);
+        } else {
+            ++it;
+        }
     }
     ggml_backend_buffer_free(buffer);
     buffers.erase(buffer);
@@ -2695,17 +2714,33 @@ bool rpc_server::set_tensor_delta(const std::vector<uint8_t> & input) {
     if (!rpc_check_region(__func__, tensor, request.offset, request.size)) {
         return false;
     }
+    // the host keeps to the same bounds, so a request over them is a host bug or a hostile client
+    if (request.size > RPC_DELTA_MAX_SIZE) {
+        LOG_ERROR("[%s] region of %" PRIu64 " bytes, over the %zu byte limit\n", __func__, request.size, RPC_DELTA_MAX_SIZE);
+        return false;
+    }
     if (request.mode == RPC_DELTA_BASE_DROP) {
         delta_regions.clear();
+        delta_bytes = 0;
     }
     const auto key = std::make_tuple(tensor->buffer, (uint64_t) (uintptr_t) tensor->data + request.offset, request.size);
-    std::vector<uint8_t> & region = delta_regions[key];
-
-    if (request.mode == RPC_DELTA_PATCH) {
-        if (region.size() != request.size) {
+    auto it = delta_regions.find(key);
+    if (it == delta_regions.end()) {
+        if (request.mode == RPC_DELTA_PATCH) {
             LOG_ERROR("[%s] patch for a region the server does not hold\n", __func__);
             return false;
         }
+        if (delta_bytes + request.size > RPC_DELTA_MAX_BYTES) {
+            LOG_ERROR("[%s] regions would hold %zu bytes, over the %zu byte limit\n", __func__,
+                      delta_bytes + (size_t) request.size, RPC_DELTA_MAX_BYTES);
+            return false;
+        }
+        it = delta_regions.emplace(key, std::vector<uint8_t>(request.size)).first;
+        delta_bytes += request.size;
+    }
+    std::vector<uint8_t> & region = it->second;
+
+    if (request.mode == RPC_DELTA_PATCH) {
         const uint8_t * runs_p;
         if (!reader.read_bytes(runs_p, request.n_runs, sizeof(rpc_delta_run))) {
             return false;
@@ -2725,7 +2760,7 @@ bool rpc_server::set_tensor_delta(const std::vector<uint8_t> & input) {
         if (request.n_runs != 0 || !reader.read_bytes(bytes, request.size)) {
             return false;
         }
-        region.assign(bytes, bytes + request.size);
+        memcpy(region.data(), bytes, request.size);
     }
     if (!reader.empty()) {
         LOG_ERROR("[%s] trailing bytes\n", __func__);

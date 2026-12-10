@@ -49,6 +49,7 @@ RPC_CONN_CAPS_SIZE = 24
 # the requests in TENSOR_DATA_CMDS start with an rpc_tensor
 RPC_TENSOR_NAME_OFFSET = 228
 RPC_TENSOR_NAME_SIZE = 64
+DELTA_REQ_TAIL = 24
 FLAG_SET_TENSOR_FILE = 1 << 6
 FLAG_FILE_LOAD_TOTALS = 1 << 5
 FLAG_FORK_V1 = 1 << 7
@@ -286,6 +287,8 @@ class Proxy:
         self.lock = threading.Lock()
         self.frames: collections.Counter[int] = collections.Counter()
         self.tensor_bytes = 0
+        # SET_TENSOR_DELTA requests by mode (0 patch, 1 base, 2 base after dropping all regions)
+        self.delta_modes: collections.Counter[int] = collections.Counter()
         # model weights (tensor names ending in ".weight") whose data went over this connection; graph inputs that
         # the scheduler copies to a worker before a computation are not weights
         self.weight_uploads: list[str] = []
@@ -367,6 +370,15 @@ class Proxy:
                             self.weight_uploads.append(name)
                     u.sendall(head)
                     left -= len(head)
+                    if cmd == CMD_SET_TENSOR_DELTA and left >= DELTA_REQ_TAIL:
+                        # | rpc_tensor | offset u64 | size u64 | n_runs u32 | mode u32 |
+                        tail = recv_exact(c, DELTA_REQ_TAIL)
+                        if tail is None:
+                            raise OSError("client closed mid-request")
+                        with self.lock:
+                            self.delta_modes[struct.unpack("<QQII", tail)[3]] += 1
+                        u.sendall(tail)
+                        left -= len(tail)
                 while left > 0:
                     if cmd in TENSOR_DATA_CMDS and self.hold_after is not None and self.tensor_bytes >= self.hold_after:
                         self.held.set()
@@ -860,8 +872,9 @@ def c_supports_op_batched(h: Harness) -> None:
 @case("set-tensor-delta")
 def c_set_tensor_delta(h: Harness) -> None:
     """Change 11: graph inputs go as SET_TENSOR_DELTA (GGML_RPC_DELTA_MIN_SIZE=0 so that every input of the small
-    test model qualifies). Over several requests, which reuse and move the regions, the output stays identical to
-    the local run; with GGML_RPC_NO_DELTA=1 no delta is sent and the output is identical too."""
+    test model qualifies). Over several requests, which reuse and move the regions, patches are sent and the output
+    stays identical to the local run; with an 8 KiB cap (GGML_RPC_DELTA_MAX_BYTES) the regions are dropped on both
+    sides again and again and the output is still identical; with GGML_RPC_NO_DELTA=1 no delta is sent."""
     ref = reference(h)
     workers = [h.worker(name=f"worker{i}") for i in range(2)]
     proxies = [h.proxy(w) for w in workers]
@@ -876,7 +889,23 @@ def c_set_tensor_delta(h: Harness) -> None:
     deltas = [x.count(CMD_SET_TENSOR_DELTA) for x in proxies]
     host.stop()
     check(all(d > N_PREDICT for d in deltas), f"SET_TENSOR_DELTA requests per worker {deltas}, expected more than {N_PREDICT}")
-    print("SET_TENSOR_DELTA requests per worker:", deltas)
+    modes = [dict(x.delta_modes) for x in proxies]
+    check(all(m.get(0, 0) > 0 for m in modes), f"no patch sent: modes per worker {modes}")
+    print("SET_TENSOR_DELTA requests per worker:", deltas, "by mode:", modes)
+
+    # a cap of 8 KiB: the host drops all regions, on both sides, on almost every new region (BASE_DROP)
+    proxies = [h.proxy(w) for w in workers]
+    host = load_and_compare(h, [x.port for x in proxies], ref,
+                            {"GGML_RPC_DELTA_MIN_SIZE": "0", "GGML_RPC_DELTA_MAX_BYTES": "8192"}, name="host-tiny-cap")
+    for n in (5, 23, 9):
+        out = host.complete([1] + [300 + i for i in range(n - 1)], n_predict=4)
+        check(out["tokens"] and len(out["tokens"]) == 4, f"tiny cap, prompt of {n} tokens: unexpected output {out}")
+    out = host.complete()
+    host.stop()
+    check(out == ref, f"tiny cap: output differs from the local reference\n  got: {out['tokens']}\n  ref: {ref['tokens']}")
+    modes = [dict(x.delta_modes) for x in proxies]
+    check(all(m.get(2, 0) > 0 for m in modes), f"tiny cap: no BASE_DROP sent: modes per worker {modes}")
+    print("tiny cap, SET_TENSOR_DELTA by mode:", modes)
 
     proxies = [h.proxy(w) for w in workers]
     host = load_and_compare(h, [x.port for x in proxies], ref, {"GGML_RPC_DELTA_MIN_SIZE": "0", "GGML_RPC_NO_DELTA": "1"},
