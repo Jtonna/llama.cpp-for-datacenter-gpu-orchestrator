@@ -7727,7 +7727,8 @@ struct test_mul_mat_scale_silu : public test_case {
     }
 
     double max_nmse_err() override {
-        return 5e-4;
+        // one token with f32 weights leaves only the rounding order of the fused ops
+        return type_a == GGML_TYPE_F32 && n == 1 ? 1e-10 : 5e-4;
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -7781,7 +7782,8 @@ struct test_mul_mat_glu : public test_case {
     }
 
     double max_nmse_err() override {
-        return 5e-4;
+        // one token with f32 weights leaves only the rounding order of the fused ops
+        return type_a == GGML_TYPE_F32 && n == 1 ? 1e-10 : 5e-4;
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -7872,7 +7874,8 @@ struct test_moe_down_sum : public test_case {
     }
 
     double max_nmse_err() override {
-        return 5e-4;
+        // one token with f32 weights leaves only the rounding order of the fused ops
+        return type_a == GGML_TYPE_F32 && n == 1 ? 1e-10 : 5e-4;
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -7951,7 +7954,8 @@ struct test_mul_mat_gate_add : public test_case {
     }
 
     double max_nmse_err() override {
-        return 5e-4;
+        // one token with f32 weights leaves only the rounding order of the fused ops
+        return type_a == GGML_TYPE_F32 && n == 1 ? 1e-10 : 5e-4;
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -7997,6 +8001,10 @@ struct test_rms_norm_scale : public test_case {
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "RMS_NORM_SCALE";
+    }
+
+    double max_nmse_err() override {
+        return 1e-10;
     }
 
     bool run_whole_graph() override { return true; }
