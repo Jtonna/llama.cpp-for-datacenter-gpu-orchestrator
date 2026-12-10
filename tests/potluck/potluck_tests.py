@@ -42,7 +42,8 @@ CMD_SET_TENSOR_2D = 18
 CMD_SET_TENSOR_FILE = 24
 CMD_SUPPORTS_OP = 23
 CMD_FILE_IDENTITY = 25
-TENSOR_DATA_CMDS = {CMD_SET_TENSOR, CMD_SET_TENSOR_HASH, CMD_SET_TENSOR_2D}
+CMD_SET_TENSOR_DELTA = 26
+TENSOR_DATA_CMDS = {CMD_SET_TENSOR, CMD_SET_TENSOR_HASH, CMD_SET_TENSOR_2D, CMD_SET_TENSOR_DELTA}
 RPC_CONN_CAPS_SIZE = 24
 # rpc_tensor.name: offset and size inside the packed struct (GGML_MAX_SRC 10, GGML_MAX_OP_PARAMS 64, GGML_MAX_NAME 64);
 # the requests in TENSOR_DATA_CMDS start with an rpc_tensor
@@ -51,6 +52,7 @@ RPC_TENSOR_NAME_SIZE = 64
 FLAG_SET_TENSOR_FILE = 1 << 6
 FLAG_FILE_LOAD_TOTALS = 1 << 5
 FLAG_FORK_V1 = 1 << 7
+FLAG_SET_TENSOR_DELTA = 1 << 4
 REASON_OK, REASON_REFUSED, REASON_SIZE_MISMATCH, REASON_DIGEST_MISMATCH = 0, 1, 2, 3
 
 PROMPT = [1, 300, 301, 302, 303, 304, 305, 306]
@@ -553,8 +555,10 @@ def c_hello_flags(h: Harness) -> None:
     check((major, minor) == (11, 0), f"protocol {major}.{minor}, expected 11.0")
     check(flags & (FLAG_SET_TENSOR_FILE | FLAG_FILE_LOAD_TOTALS | FLAG_FORK_V1) == FLAG_SET_TENSOR_FILE | FLAG_FILE_LOAD_TOTALS,
           f"flags {flags:#04x} with --model-dir, expected bits 0x40 and 0x20 and not 0x80")
+    check(flags & FLAG_SET_TENSOR_DELTA, f"flags {flags:#04x} with --model-dir, expected bit 0x10 (SET_TENSOR_DELTA)")
     _, _, _, flags = RawRpc(without.port).hello()
     check(flags & 0xe0 == 0, f"flags {flags:#04x} without --model-dir, expected none of 0xe0")
+    check(flags & FLAG_SET_TENSOR_DELTA, f"flags {flags:#04x} without --model-dir, expected bit 0x10 (SET_TENSOR_DELTA)")
 
 
 @case("rpc-path-confinement")
@@ -851,6 +855,33 @@ def c_supports_op_batched(h: Harness) -> None:
     print("SUPPORTS_OP requests per prompt (length, requests):", deltas)
     out = host.complete()
     check(out == ref, f"output differs from the local reference after the new shapes\n  got: {out['tokens']}\n  ref: {ref['tokens']}")
+
+
+@case("set-tensor-delta")
+def c_set_tensor_delta(h: Harness) -> None:
+    """Change 11: graph inputs go as SET_TENSOR_DELTA (GGML_RPC_DELTA_MIN_SIZE=0 so that every input of the small
+    test model qualifies). Over several requests, which reuse and move the regions, the output stays identical to
+    the local run; with GGML_RPC_NO_DELTA=1 no delta is sent and the output is identical too."""
+    ref = reference(h)
+    workers = [h.worker(name=f"worker{i}") for i in range(2)]
+    proxies = [h.proxy(w) for w in workers]
+    host = load_and_compare(h, [x.port for x in proxies], ref, {"GGML_RPC_DELTA_MIN_SIZE": "0"}, name="host-delta")
+    for n in (5, 23, 9):
+        out = host.complete([1] + [300 + i for i in range(n - 1)], n_predict=4)
+        check(out["tokens"] and len(out["tokens"]) == 4, f"prompt of {n} tokens: unexpected output {out}")
+    out = host.complete()
+    check(out == ref, f"output differs from the local reference after other prompts\n  got: {out['tokens']}\n  ref: {ref['tokens']}")
+    deltas = [x.count(CMD_SET_TENSOR_DELTA) for x in proxies]
+    host.stop()
+    check(all(d > N_PREDICT for d in deltas), f"SET_TENSOR_DELTA requests per worker {deltas}, expected more than {N_PREDICT}")
+    print("SET_TENSOR_DELTA requests per worker:", deltas)
+
+    proxies = [h.proxy(w) for w in workers]
+    host = load_and_compare(h, [x.port for x in proxies], ref, {"GGML_RPC_DELTA_MIN_SIZE": "0", "GGML_RPC_NO_DELTA": "1"},
+                            name="host-no-delta")
+    host.stop()
+    deltas = [x.count(CMD_SET_TENSOR_DELTA) for x in proxies]
+    check(deltas == [0, 0], f"GGML_RPC_NO_DELTA=1 still sent SET_TENSOR_DELTA {deltas}")
 
 
 @case("known-gap-unreachable-worker-loads-locally")
