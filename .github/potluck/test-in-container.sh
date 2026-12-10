@@ -31,16 +31,16 @@ extra_pkgs=""
 apt-get update -qq --error-on=any && apt-get install -y -qq --no-install-recommends ca-certificates >/dev/null || finish 1
 source_note="snapshot $VULKAN_APT_SNAPSHOT"
 ok=0
-for i in 1 2 3 4; do
+for i in 1 2 3; do
   # a slow snapshot can hold one update for many minutes
-  if timeout 180 apt-get update -qq --error-on=any --snapshot "$VULKAN_APT_SNAPSHOT"; then ok=1; break; fi
-  echo "snapshot index not available (attempt $i), retrying in $((i * 30)) s" >&2
-  sleep $((i * 30))
+  if timeout 90 apt-get update -qq --error-on=any --snapshot "$VULKAN_APT_SNAPSHOT"; then ok=1; break; fi
+  echo "snapshot index not available (attempt $i), retrying in $((i * 15)) s" >&2
+  sleep $((i * 15))
 done
 # shellcheck disable=SC2086
-if [ "$ok" = 1 ] && ! timeout 900 apt-get install -y -qq --no-install-recommends --snapshot "$VULKAN_APT_SNAPSHOT" \
+if [ "$ok" = 1 ] && ! timeout 300 apt-get install -y -qq --no-install-recommends --snapshot "$VULKAN_APT_SNAPSHOT" \
     $toolchain python3 python3-venv $extra_pkgs >/dev/null; then
-  echo "install from the snapshot failed or took more than 15 min" >&2
+  echo "install from the snapshot failed or took more than 5 min" >&2
   ok=0
 fi
 if [ "$ok" = 1 ]; then

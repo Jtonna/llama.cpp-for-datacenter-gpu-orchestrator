@@ -126,8 +126,8 @@ JOBS=8 .github/potluck/test.sh test-out           # the whole suite
 Besides the snapshot, the full suite needs PyPI, download.pytorch.org and
 Hugging Face (two upstream tests download a small model and tokenizer files).
 When the snapshot service does not answer (it has returned 503 and 404 for
-hours at a time), the tests try the index four times (at most 3 minutes each,
-with pauses of 30 to 120 s) and the install once (at most 15 minutes), then
+hours at a time), the tests try the index three times (at most 90 s each,
+with pauses of 15 and 30 s) and the install once (at most 5 minutes), then
 install the toolchain from the live Ubuntu archive, the pinned versions where
 the archive still has them, and say so in `test-summary.txt`;
 `POTLUCK_TEST_STRICT_SNAPSHOT=1` turns this off. Release builds never fall
