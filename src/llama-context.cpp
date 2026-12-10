@@ -721,6 +721,19 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     }
 }
 
+// let devices preprocess a freshly built graph before the scheduler splits it (e.g. RPC devices fetch the
+// supports_op answers for every node in one round trip instead of one blocking round trip per node)
+static void llama_graph_preprocess(const std::vector<ggml_backend_ptr> & backends, const ggml_cgraph * gf) {
+    for (const auto & backend : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto * graph_preprocess_fn = reg ? (ggml_backend_dev_graph_preprocess_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_graph_preprocess") : nullptr;
+        if (graph_preprocess_fn) {
+            graph_preprocess_fn(dev, gf);
+        }
+    }
+}
+
 static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
     std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>> users;
     for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
@@ -1858,6 +1871,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ret = GGML_STATUS_FAILED;
             return nullptr;
         }
+
+        // potluck: a new ubatch shape is a new graph; without this the scheduler asked each RPC device
+        // SUPPORTS_OP once per node, about 450 blocking round trips (~2 s) per new shape
+        llama_graph_preprocess(backends, gf);
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
@@ -3080,14 +3097,7 @@ ggml_cgraph * llama_context::graph_reserve(
     this->n_outputs = save_n_outputs;
 
     // let devices preprocess the graph (e.g. remote devices prefetch supports_op results)
-    for (auto & backend : backends) {
-        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
-        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-        auto * graph_preprocess_fn = reg ? (ggml_backend_dev_graph_preprocess_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_graph_preprocess") : nullptr;
-        if (graph_preprocess_fn) {
-            graph_preprocess_fn(dev, gf);
-        }
-    }
+    llama_graph_preprocess(backends, gf);
 
     // initialize scheduler with the specified graph
     if (split_only) {
