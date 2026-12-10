@@ -5984,6 +5984,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->disable_fusion_mat_vec_post = getenv("GGML_VK_DISABLE_FUSION_MAT_VEC_POST") != nullptr;
         device->disable_fusion_mat_vec_glu = getenv("GGML_VK_DISABLE_FUSION_MAT_VEC_GLU") != nullptr;
         device->disable_fusion_moe_sum = getenv("GGML_VK_DISABLE_FUSION_MOE_SUM") != nullptr;
+        device->disable_fusion_mat_vec_gate_add = getenv("GGML_VK_DISABLE_FUSION_MAT_VEC_GATE_ADD") != nullptr;
         device->disable_stream_k = getenv("GGML_VK_DISABLE_STREAM_K") != nullptr;
         device->force_stream_k = getenv("GGML_VK_FORCE_STREAM_K") != nullptr;
 
@@ -8197,6 +8198,13 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
             post_scale = ggml_get_op_params_f32(cgraph->nodes[node_idx + 1], 0);
             post_rows = (uint32_t)silu->ne[0];
             d_F1 = ggml_vk_tensor_subbuffer(ctx, silu);
+        } else if ((ctx->fused_mat_vec_post_flags & MAT_VEC_FUSION_FLAGS_POST_SIGMUL) != 0) {
+            // MUL_MAT, gate MUL_MAT, SIGMOID, MUL, ADD: the gate is already stored (see ggml_vk_build_graph)
+            GGML_ASSERT(ctx->num_additional_fused_ops == 4);
+            const ggml_tensor * mul = cgraph->nodes[node_idx + 3];
+            const ggml_tensor * add = cgraph->nodes[node_idx + 4];
+            d_F0 = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + 1]);
+            d_F1 = ggml_vk_tensor_subbuffer(ctx, add->src[0] == mul ? add->src[1] : add->src[0]);
         } else {
             GGML_ASSERT(ctx->num_additional_fused_ops == 1);
             const ggml_tensor * glu = cgraph->nodes[node_idx + 1];
@@ -14947,6 +14955,17 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_MUL_MAT:
+        if ((ctx->fused_mat_vec_post_flags & MAT_VEC_FUSION_FLAGS_POST_SIGMUL) != 0) {
+            // MUL_MAT_GATE_ADD: store the scalar gate (node_idx + 1) with its own dispatch first
+            const int num_fused = ctx->num_additional_fused_ops;
+            const uint32_t post_flags = ctx->fused_mat_vec_post_flags;
+            ctx->num_additional_fused_ops = 0;
+            ctx->fused_mat_vec_post_flags = 0;
+            ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx + 1);
+            ctx->num_additional_fused_ops = num_fused;
+            ctx->fused_mat_vec_post_flags = post_flags;
+            ggml_vk_sync_buffers(ctx, compute_ctx);
+        }
         ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx);
 
         break;
@@ -16172,6 +16191,53 @@ static uint32_t ggml_vk_can_fuse_mat_vec_glu(const ggml_backend_vk_context * ctx
     return is_gate ? MAT_VEC_FUSION_FLAGS_GLU_GATE : MAT_VEC_FUSION_FLAGS_GLU_UP;
 }
 
+// MUL_MAT (mat-vec), gate MUL_MAT with one output, SIGMOID(gate), MUL, ADD of a residual: the gate mat-vec runs first,
+// then the mat-vec stores residual + result * sigmoid(gate).
+static bool ggml_vk_can_fuse_mat_vec_gate_add(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (ctx->device->disable_fusion_mat_vec_gate_add) {
+        return false;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, mul_mat_gate_add_pattern, { node_idx + 4 })) {
+        return false;
+    }
+
+    const ggml_tensor * mm   = cgraph->nodes[node_idx];
+    const ggml_tensor * gate = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * sig  = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * mul  = cgraph->nodes[node_idx + 3];
+    const ggml_tensor * add  = cgraph->nodes[node_idx + 4];
+
+    if (!ggml_vk_mul_mat_is_plain_mat_vec(ctx, mm)) {
+        return false;
+    }
+    // the gate is a stored scalar, computed by its own dispatch; it must not need the mat-vec result
+    if (gate->type != GGML_TYPE_F32 || ggml_nelements(gate) != 1 || gate->src[2] != nullptr ||
+        gate->src[0] == mm || gate->src[1] == mm || get_misalign_bytes(ctx, gate) != 0) {
+        return false;
+    }
+    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != gate || sig->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!((mul->src[0] == mm && mul->src[1] == sig) || (mul->src[0] == sig && mul->src[1] == mm))) {
+        return false;
+    }
+    if (add->src[0] != mul && add->src[1] != mul) {
+        return false;
+    }
+    const ggml_tensor * res = add->src[0] == mul ? add->src[1] : add->src[0];
+    if (res == mul || mul->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 || res->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_are_same_shape(mm, mul) || !ggml_are_same_shape(mm, add) || !ggml_are_same_shape(mm, res) ||
+        !ggml_is_contiguous(res) || !ggml_is_contiguous(add)) {
+        return false;
+    }
+    if (get_misalign_bytes(ctx, res) != 0 || get_misalign_bytes(ctx, add) != 0) {
+        return false;
+    }
+    return true;
+}
+
 // The MoE expert output: MUL_MAT_ID (mat-vec) -> MUL by the router weights -> one VIEW per expert slot -> ADD chain.
 // One dispatch stores the weighted sum over the slots. Returns the number of fused nodes, or 0.
 static int ggml_vk_can_fuse_moe_sum(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
@@ -16990,6 +17056,15 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_ops_write_mask |= 1 << 1;
                 fusion_string = "MUL_MAT_SCALE_SILU";
                 std::fill_n(op_srcs_fused_elementwise, 4, false);
+            } else if (ggml_vk_can_fuse_mat_vec_gate_add(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 4;
+                ctx->fused_mat_vec_post_flags = MAT_VEC_FUSION_FLAGS_POST_SIGMUL | MAT_VEC_FUSION_FLAGS_POST_ADD;
+                // the gate is stored by its own dispatch, before the fused mat-vec
+                ctx->fused_ops_write_mask |= 1 << 1;
+                fusion_string = "MUL_MAT_GATE_ADD";
+                std::fill_n(op_srcs_fused_elementwise, 4, false);
+                // each row reads the residual at its own index before it stores the result
+                op_srcs_fused_elementwise[4] = true;
             } else if (const uint32_t glu_flag = ggml_vk_can_fuse_mat_vec_glu(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = 1;
                 ctx->fused_mat_vec_post_flags = glu_flag;

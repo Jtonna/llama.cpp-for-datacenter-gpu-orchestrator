@@ -7938,6 +7938,52 @@ struct test_moe_down_sum : public test_case {
     }
 };
 
+// mat-vec gated by the sigmoid of a scalar mat-vec, added to a residual (the gated shared expert of qwen3next/qwen4exp)
+struct test_mul_mat_gate_add : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t n;   // result vectors, 1 for the fused path
+    const int64_t k;
+    const bool res_first; // the residual is the first operand of the add
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_a, m, n, k, res_first);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_GATE_ADD";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_mul_mat_gate_add(ggml_type type_a = GGML_TYPE_Q8_0, int64_t m = 2048, int64_t n = 1, int64_t k = 512, bool res_first = true)
+        : type_a(type_a), m(m), n(n), k(k), res_first(res_first) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_set_name(a, "a");
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(b, "b");
+        ggml_tensor * a_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_set_name(a_gate, "a_gate");
+        ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n);
+        ggml_set_name(res, "res");
+
+        ggml_tensor * h = ggml_mul_mat(ctx, a, b);
+        ggml_tensor * gate = ggml_sigmoid(ctx, ggml_mul_mat(ctx, a_gate, b));
+        ggml_tensor * gated = ggml_mul(ctx, h, gate);
+        ggml_tensor * out = res_first ? ggml_add(ctx, res, gated) : ggml_add(ctx, gated, res);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 struct test_mul_mat_id_shared : public test_case {
     const ggml_type type;
     const int64_t n;
@@ -15300,6 +15346,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_moe_down_sum(type_a, 8, 2, 67, 1, 256));
         test_cases.emplace_back(new test_moe_down_sum(type_a, 16, 15, 33, 1, 256, true));
         test_cases.emplace_back(new test_moe_down_sum(type_a, 16, 8, 2048, 3, 512));
+        for (bool res_first : { true, false }) {
+            test_cases.emplace_back(new test_mul_mat_gate_add(type_a, 2048, 1, 512, res_first));
+            test_cases.emplace_back(new test_mul_mat_gate_add(type_a, 67, 1, 256, res_first));
+            test_cases.emplace_back(new test_mul_mat_gate_add(type_a, 2048, 3, 512, res_first));
+        }
         test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 260, 256, 8192, 1, 0.25f));
         test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 67, 63, 512, 1, -1.5f));
         test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 33, 33, 256, 1, 0.25f));

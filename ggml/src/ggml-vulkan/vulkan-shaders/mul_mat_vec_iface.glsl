@@ -20,6 +20,9 @@
 // _SUM_EXPERTS (id only): one workgroup computes a row for every expert slot and stores the sum of the results,
 // each weighted by data_fuse0[slot]; the result is [rows] per token instead of [rows, n_expert_used]
 #define MAT_VEC_FUSION_FLAGS_SUM_EXPERTS 0x800
+// _POST_SIGMUL (dense only): multiply by sigmoid(data_fuse0[0]); _POST_ADD (dense only): then add data_fuse1
+#define MAT_VEC_FUSION_FLAGS_POST_SIGMUL 0x1000
+#define MAT_VEC_FUSION_FLAGS_POST_ADD 0x2000
 
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
 #if defined(A_TYPEV4)

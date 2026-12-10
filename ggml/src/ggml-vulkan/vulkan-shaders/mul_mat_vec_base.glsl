@@ -108,7 +108,8 @@ layout (constant_id = 2) const uint NUM_COLS = 1;
 
 // post ops of a fused chain, applied to a finished result just before it is stored at data_d[d_idx]
 FLOAT_TYPE mmv_post(const FLOAT_TYPE v, const uint d_idx, const uint row) {
-    if ((p.fusion_flags & (MAT_VEC_FUSION_FLAGS_POST_SCALE | MAT_VEC_FUSION_FLAGS_GLU_GATE | MAT_VEC_FUSION_FLAGS_GLU_UP | MAT_VEC_FUSION_FLAGS_SILU_OUT)) == 0) {
+    if ((p.fusion_flags & (MAT_VEC_FUSION_FLAGS_POST_SCALE | MAT_VEC_FUSION_FLAGS_GLU_GATE | MAT_VEC_FUSION_FLAGS_GLU_UP | MAT_VEC_FUSION_FLAGS_SILU_OUT |
+                           MAT_VEC_FUSION_FLAGS_POST_SIGMUL | MAT_VEC_FUSION_FLAGS_POST_ADD)) == 0) {
         return v;
     }
     float f = float(v);
@@ -124,6 +125,12 @@ FLOAT_TYPE mmv_post(const FLOAT_TYPE v, const uint d_idx, const uint row) {
         f = g / (1.0f + exp(-g)) * f;
     }
 #ifndef MUL_MAT_ID
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_POST_SIGMUL) != 0) {
+        f *= 1.0f / (1.0f + exp(-float(data_fuse0[0])));
+    }
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_POST_ADD) != 0) {
+        f += float(data_fuse1[d_idx]);
+    }
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SILU_OUT) != 0 && row < p.post_rows) {
         data_fuse1[row] = D_TYPE(f / (1.0f + exp(-f)));
     }
