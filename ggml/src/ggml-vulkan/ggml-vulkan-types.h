@@ -1117,6 +1117,7 @@ struct vk_device_struct {
     bool disable_fusion_mat_vec_glu;  // GGML_VK_DISABLE_FUSION_MAT_VEC_GLU: mat-vec (dense or by expert id) + split swiglu
     bool disable_fusion_moe_sum;      // GGML_VK_DISABLE_FUSION_MOE_SUM: expert mat-vec + router weights + sum over the experts
     bool disable_fusion_mat_vec_gate_add; // GGML_VK_DISABLE_FUSION_MAT_VEC_GATE_ADD: mat-vec * sigmoid(scalar gate mat-vec) + residual
+    bool disable_fusion_rms_norm_scale;   // GGML_VK_DISABLE_FUSION_RMS_NORM_SCALE: rms_norm + scale (the l2 norm of the delta-net q and k)
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
     std::map<std::string, uint64_t> fusion_counts;
@@ -1440,6 +1441,8 @@ struct ggml_backend_vk_context {
     bool fused_hc_post_gate {};
     // MAT_VEC_FUSION_FLAGS_POST_SCALE/_GLU_GATE/_GLU_UP/_SILU_OUT of the mat-vec chain being fused, 0 if none
     uint32_t fused_mat_vec_post_flags {};
+    // RMS_NORM + SCALE: the scale factor folded into the norm, 0 if not fused
+    float fused_rms_norm_post_scale {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

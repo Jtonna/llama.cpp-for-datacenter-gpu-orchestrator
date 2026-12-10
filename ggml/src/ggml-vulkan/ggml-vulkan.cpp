@@ -5985,6 +5985,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->disable_fusion_mat_vec_glu = getenv("GGML_VK_DISABLE_FUSION_MAT_VEC_GLU") != nullptr;
         device->disable_fusion_moe_sum = getenv("GGML_VK_DISABLE_FUSION_MOE_SUM") != nullptr;
         device->disable_fusion_mat_vec_gate_add = getenv("GGML_VK_DISABLE_FUSION_MAT_VEC_GATE_ADD") != nullptr;
+        device->disable_fusion_rms_norm_scale = getenv("GGML_VK_DISABLE_FUSION_RMS_NORM_SCALE") != nullptr;
         device->disable_stream_k = getenv("GGML_VK_DISABLE_STREAM_K") != nullptr;
         device->force_stream_k = getenv("GGML_VK_FORCE_STREAM_K") != nullptr;
 
@@ -13114,6 +13115,11 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
         ggml_tensor * mul = cgraph->nodes[node_idx + 1];
         dst = mul;
         src1 = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+    } else if (ctx->fused_rms_norm_post_scale != 0.0f) {
+        // RMS_NORM_SCALE: the norm stores the scaled rows in the SCALE node
+        GGML_ASSERT(ctx->num_additional_fused_ops == 1 && !ctx->do_add_rms_partials);
+        dst = cgraph->nodes[node_idx + 1];
+        src1 = src0;
     } else {
         dst = rms;
         src1 = src0;
@@ -13121,6 +13127,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
 
     const uint32_t num_partials = ctx->do_add_rms_partials ? ggml_vk_rms_num_partials(ctx, dst) : 0;
     vk_op_binary_push_constants bin = ggml_vk_rms_norm_push_constants(src0, src1, dst, op_params[0], num_partials);
+    bin.param2 = ctx->fused_rms_norm_post_scale;
 
     if (ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE ||
         ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE_VIEW_SET_ROWS) {
@@ -16191,6 +16198,31 @@ static uint32_t ggml_vk_can_fuse_mat_vec_glu(const ggml_backend_vk_context * ctx
     return is_gate ? MAT_VEC_FUSION_FLAGS_GLU_GATE : MAT_VEC_FUSION_FLAGS_GLU_UP;
 }
 
+// RMS_NORM -> SCALE (no bias): the factor is folded into the norm. Returns the factor, or 0.
+static float ggml_vk_can_fuse_rms_norm_scale(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (ctx->device->disable_fusion_rms_norm_scale || ctx->do_add_rms_partials) {
+        return 0.0f;
+    }
+    if (!ggml_can_fuse(cgraph, node_idx, { GGML_OP_RMS_NORM, GGML_OP_SCALE })) {
+        return 0.0f;
+    }
+
+    const ggml_tensor * rms   = cgraph->nodes[node_idx];
+    const ggml_tensor * scale = cgraph->nodes[node_idx + 1];
+
+    if (scale->src[0] != rms || rms->src[0]->type != GGML_TYPE_F32 || rms->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32) {
+        return 0.0f;
+    }
+    if (!ggml_is_contiguous(scale) || !ggml_is_contiguous_rows(rms->src[0])) {
+        return 0.0f;
+    }
+    const float s = ggml_get_op_params_f32(scale, 0);
+    if (ggml_get_op_params_f32(scale, 1) != 0.0f || s == 0.0f || !std::isfinite(s)) {
+        return 0.0f;
+    }
+    return s;
+}
+
 // MUL_MAT (mat-vec), gate MUL_MAT with one output, SIGMOID(gate), MUL, ADD of a residual: the gate mat-vec runs first,
 // then the mat-vec stores residual + result * sigmoid(gate).
 static bool ggml_vk_can_fuse_mat_vec_gate_add(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
@@ -17009,6 +17041,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
         ctx->fused_mat_vec_post_flags = 0;
+        ctx->fused_rms_norm_post_scale = 0.0f;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         const char *fusion_string {};
         if (!ctx->device->disable_fusion) {
@@ -17132,6 +17165,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 fusion_string = "RMS_NORM_MUL";
                 // rms_norm is not elementwise, but whole rows must be consumed and the scale factor computed before
                 // they are overwritten, and one workgroup per row. So close enough.
+                op_srcs_fused_elementwise[0] = true;
+                op_srcs_fused_elementwise[1] = true;
+            } else if (const float rms_scale = ggml_vk_can_fuse_rms_norm_scale(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_rms_norm_post_scale = rms_scale;
+                fusion_string = "RMS_NORM_SCALE";
+                // as RMS_NORM_MUL: each row is summed, then rewritten element by element
                 op_srcs_fused_elementwise[0] = true;
                 op_srcs_fused_elementwise[1] = true;
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL })) {
@@ -17289,6 +17329,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
                 ctx->fused_mat_vec_post_flags = 0;
+                ctx->fused_rms_norm_post_scale = 0.0f;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }
@@ -17653,6 +17694,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     is_src_of(graph->nodes[j], graph->nodes[c]) &&
                     !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_RMS_NORM && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
                     !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_UNARY && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
+                    !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_RMS_NORM && graph->nodes[j]->op == GGML_OP_SCALE) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT && graph->nodes[j]->op == GGML_OP_ADD) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_ADD_ID) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_MUL) &&

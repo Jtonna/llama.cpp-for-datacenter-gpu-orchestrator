@@ -138,7 +138,8 @@ void rms_norm(uint num_iters) {
             #endif
 
             const FLOAT_TYPE mean = sum / FLOAT_TYPE(ncols);
-            const FLOAT_TYPE scale = inversesqrt(mean + FLOAT_TYPE(p.param1));
+            // param2: the factor of a fused SCALE (RMS_NORM_SCALE), 0 if there is none
+            const FLOAT_TYPE scale = inversesqrt(mean + FLOAT_TYPE(p.param1)) * (p.param2 != 0.0f ? FLOAT_TYPE(p.param2) : FLOAT_TYPE(1.0f));
 
 #if RMS_NORM_ROPE_FUSION
             for (uint col = tid; col < ncols; col += BLOCK_SIZE) {
