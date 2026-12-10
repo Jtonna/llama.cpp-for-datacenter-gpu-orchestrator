@@ -1403,6 +1403,9 @@ struct ggml_cuda_pool {
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
+
+    // device memory the pool holds right now (allocated or cached), for the backend's scratch report
+    virtual size_t reserved() const { return 0; }
 };
 
 template<typename T>

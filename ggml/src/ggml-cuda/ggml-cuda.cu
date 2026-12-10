@@ -557,6 +557,10 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         GGML_ASSERT(pool_size == 0);
     }
 
+    size_t reserved() const override {
+        return pool_size;
+    }
+
     void clear_pool() {
         ggml_cuda_set_device(device);
         for (int i = 0; i < MAX_BUFFERS; ++i) {
@@ -687,6 +691,10 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         device(device),
         physical_device(ggml_cuda_get_physical_device(device)),
         granularity(ggml_cuda_info().devices[device].vmm_granularity) {
+    }
+
+    size_t reserved() const override {
+        return pool_size;
     }
 
     ~ggml_cuda_pool_vmm() {
@@ -3495,7 +3503,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
+                static const bool scratch_log = getenv("GGML_SCRATCH_LOG") != nullptr;
+                const size_t scratch_before = scratch_log ? cuda_ctx->pool().reserved() : 0;
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                if (scratch_log && cuda_ctx->pool().reserved() > scratch_before) {
+                    GGML_LOG_INFO("ggml_cuda_scratch[%p]: %s (%s) grew the pool %.2f -> %.2f MiB\n", (void *) cuda_ctx, node->name, ggml_op_desc(node),
+                        scratch_before / 1048576.0, cuda_ctx->pool().reserved() / 1048576.0);
+                }
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
@@ -3922,6 +3936,23 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
 static ggml_guid_t ggml_backend_cuda_guid() {
     static ggml_guid guid = { 0x2c, 0xdd, 0xe8, 0x1c, 0x65, 0xb3, 0x65, 0x73, 0x6a, 0x12, 0x88, 0x61, 0x1c, 0xc9, 0xdc, 0x25 };
     return &guid;
+}
+
+// device memory this backend holds outside ggml buffers: the memory pools and the cuBLAS workspaces
+static size_t ggml_backend_cuda_scratch_size(ggml_backend_t backend) {
+    const ggml_backend_cuda_context * ctx = (const ggml_backend_cuda_context *) backend->context;
+    size_t size = 0;
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+        for (int s = 0; s < GGML_CUDA_MAX_STREAMS; s++) {
+            if (ctx->pools[d][s]) {
+                size += ctx->pools[d][s]->reserved();
+            }
+            if (ctx->cublas_workspaces[d][s] != nullptr) {
+                size += ctx->cublas_workspace_sizes[d];
+            }
+        }
+    }
+    return size;
 }
 
 bool ggml_backend_is_cuda(ggml_backend_t backend) {
@@ -4913,6 +4944,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_get_scratch_size") == 0) {
+        return (void *)ggml_backend_cuda_scratch_size;
     }
     return nullptr;
 }

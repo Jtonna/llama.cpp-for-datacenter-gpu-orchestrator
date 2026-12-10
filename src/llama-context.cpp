@@ -4204,6 +4204,19 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     for (const auto & [buft, size] : model.memory_breakdown_lazy()) {
         ret[buft].model_lazy += size;
     }
+    // backend scratch: memory the backends hold outside any ggml buffer, grown at run time
+    for (const auto & backend : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg == nullptr) {
+            continue;
+        }
+        using scratch_fn_t = size_t (*)(ggml_backend_t);
+        auto * fn = (scratch_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_scratch_size");
+        if (fn) {
+            ret[ggml_backend_dev_buffer_type(dev)].scratch += fn(backend.get());
+        }
+    }
     if (buf_h_nextn_dev) {
         ret[ggml_backend_buffer_get_type(buf_h_nextn_dev.get())].output += ggml_backend_buffer_get_size(buf_h_nextn_dev.get());
     }

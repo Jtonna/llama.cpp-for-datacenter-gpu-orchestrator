@@ -1265,6 +1265,13 @@ void common_memory_breakdown_print(const struct llama_context * ctx) {
         {"unit", "MiB"},
         {"rows", json_rows},
     }));
+
+    // backend scratch held now (outside the table, which stays as it was)
+    for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx)) {
+        if (mb.scratch > 0) {
+            LOG_TRC("%s: scratch %s = %.2f MiB\n", __func__, ggml_backend_buft_name(buft), mb.scratch / (1024.0 * 1024.0));
+        }
+    }
 }
 
 static const char * common_fit_dev_kind(ggml_backend_dev_t dev) {

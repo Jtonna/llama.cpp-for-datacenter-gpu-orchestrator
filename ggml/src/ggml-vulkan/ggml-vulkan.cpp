@@ -16975,7 +16975,17 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                       (i + ctx->num_additional_fused_ops >= last_node) ||
                       (almost_ready && !ctx->almost_ready_fence_pending);
 
+        static const bool scratch_log = getenv("GGML_SCRATCH_LOG") != nullptr;
+        const size_t sx = ctx->prealloc_size_x, sy = ctx->prealloc_size_y, sk = ctx->prealloc_size_split_k, sr = ctx->prealloc_size_add_rms_partials;
         bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit);
+        if (scratch_log && (ctx->prealloc_size_x > sx || ctx->prealloc_size_y > sy || ctx->prealloc_size_split_k > sk || ctx->prealloc_size_add_rms_partials > sr)) {
+            const ggml_tensor * n = cgraph->nodes[i];
+            GGML_LOG_INFO("ggml_vk_scratch[%p]: %s (%s, ne %lld %lld %lld %lld, src0 %s %lld x %lld, src1 %lld x %lld) x %.2f y %.2f split_k %.2f rms %.2f MiB\n",
+                (void *) ctx, n->name, ggml_op_desc(n), (long long) n->ne[0], (long long) n->ne[1], (long long) n->ne[2], (long long) n->ne[3],
+                n->src[0] ? ggml_type_name(n->src[0]->type) : "-", n->src[0] ? (long long) n->src[0]->ne[0] : 0LL, n->src[0] ? (long long) n->src[0]->ne[1] : 0LL,
+                n->src[1] ? (long long) n->src[1]->ne[0] : 0LL, n->src[1] ? (long long) n->src[1]->ne[1] : 0LL,
+                ctx->prealloc_size_x / 1048576.0, ctx->prealloc_size_y / 1048576.0, ctx->prealloc_size_split_k / 1048576.0, ctx->prealloc_size_add_rms_partials / 1048576.0);
+        }
 
         if (vk_perf_logger_enabled && enqueued) {
             compute_ctx = ggml_vk_get_compute_ctx(ctx);
@@ -17588,6 +17598,18 @@ ggml_backend_t ggml_backend_vk_init(size_t dev_num) {
     }
 
     return vk_backend;
+}
+
+// device memory this backend holds outside ggml buffers: the scratch buffers its ops grow to the largest size seen
+static size_t ggml_backend_vk_scratch_size(ggml_backend_t backend) {
+    const ggml_backend_vk_context * ctx = (const ggml_backend_vk_context *) backend->context;
+    size_t size = 0;
+    for (const vk_buffer & b : { ctx->prealloc_x, ctx->prealloc_y, ctx->prealloc_split_k, ctx->prealloc_add_rms_partials, ctx->sync_staging }) {
+        if (b) {
+            size += b->size;
+        }
+    }
+    return size;
 }
 
 bool ggml_backend_is_vk(ggml_backend_t backend) {
@@ -18649,6 +18671,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
 #endif
     if (strcmp(name, "ggml_backend_fusion_get") == 0) {
         return (void *) ggml_backend_vk_fusion_get;
+    }
+    if (strcmp(name, "ggml_backend_get_scratch_size") == 0) {
+        return (void *) ggml_backend_vk_scratch_size;
     }
     if (strcmp(name, "ggml_backend_fusion_stats_init") == 0) {
         return (void *) ggml_backend_vk_fusion_stats_init;
