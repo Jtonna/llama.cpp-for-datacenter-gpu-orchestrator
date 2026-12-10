@@ -37,17 +37,20 @@ layout (push_constant) uniform parameter
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+    float post_scale;
+    uint post_rows;
 #endif
 } p;
 
 #ifdef MUL_MAT_ID
 uint expert_id;
 bool expert_skip; // an id of -1 skips the slot, the result row is zeroed
+uint sum_expert_i0; // MAT_VEC_FUSION_FLAGS_SUM_EXPERTS: the expert slot of the current pass
 #endif
 
 void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 #ifdef MUL_MAT_ID
-    const uint expert_i0 = gl_WorkGroupID.y;
+    const uint expert_i0 = (p.fusion_flags & MAT_VEC_FUSION_FLAGS_SUM_EXPERTS) != 0 ? sum_expert_i0 : gl_WorkGroupID.y;
 #else
     const uint batch_idx = gl_WorkGroupID.y + p.base_work_group_y;
 #endif
@@ -103,8 +106,40 @@ layout (constant_id = 2) const uint NUM_COLS = 1;
         (acc) *= FLOAT_TYPE(data_fuse0[WEIGHT_SCALE_INDEX(row)]); \
     }
 
+// post ops of a fused chain, applied to a finished result just before it is stored at data_d[d_idx]
+FLOAT_TYPE mmv_post(const FLOAT_TYPE v, const uint d_idx, const uint row) {
+    if ((p.fusion_flags & (MAT_VEC_FUSION_FLAGS_POST_SCALE | MAT_VEC_FUSION_FLAGS_GLU_GATE | MAT_VEC_FUSION_FLAGS_GLU_UP | MAT_VEC_FUSION_FLAGS_SILU_OUT |
+                           MAT_VEC_FUSION_FLAGS_POST_SIGMUL | MAT_VEC_FUSION_FLAGS_POST_ADD)) == 0) {
+        return v;
+    }
+    float f = float(v);
+#ifndef MUL_MAT_ID
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_POST_SCALE) != 0) {
+        f *= p.post_scale;
+    }
+#endif
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_GLU_GATE) != 0) {
+        f = f / (1.0f + exp(-f)) * float(data_fuse0[d_idx]);
+    } else if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_GLU_UP) != 0) {
+        const float g = float(data_fuse0[d_idx]);
+        f = g / (1.0f + exp(-g)) * f;
+    }
+#ifndef MUL_MAT_ID
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_POST_SIGMUL) != 0) {
+        f *= 1.0f / (1.0f + exp(-float(data_fuse0[0])));
+    }
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_POST_ADD) != 0) {
+        f += float(data_fuse1[d_idx]);
+    }
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SILU_OUT) != 0 && row < p.post_rows) {
+        data_fuse1[row] = D_TYPE(f / (1.0f + exp(-f)));
+    }
+#endif
+    return FLOAT_TYPE(f);
+}
+
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
+void reduce_result_store(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
             temp[j][n] = subgroupAdd(temp[j][n]);
@@ -138,7 +173,7 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
                     temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(mmv_post(temp[j][n], j*p.batch_stride_d + d_offset + first_row + n, first_row + n));
             }
         }
     }
@@ -146,7 +181,7 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
 #else
 shared FLOAT_TYPE tmpsh[NUM_COLS][NUM_ROWS][BLOCK_SIZE];
 
-void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
+void reduce_result_store(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     // subgroupAdd is probably faster on devices that support it,
     // particularly when the workgroup has more than one subgroup
 #if USE_SUBGROUP_ADD
@@ -197,7 +232,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                     temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(mmv_post(temp[j][n], j*p.batch_stride_d + d_offset + first_row + n, first_row + n));
             }
         }
     }
@@ -246,10 +281,56 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                     tmpsh[j][n][0] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(tmpsh[j][n][0]);
+                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(mmv_post(tmpsh[j][n][0], j*p.batch_stride_d + d_offset + first_row + n, first_row + n));
             }
         }
     }
 #endif
 }
 #endif
+
+#ifdef MUL_MAT_ID
+// MAT_VEC_FUSION_FLAGS_SUM_EXPERTS: partial sums of this invocation over the expert slots, already weighted
+FLOAT_TYPE sum_acc[NUM_COLS][NUM_ROWS];
+#endif
+
+// Called by every mat-vec shader with the partial sums of one invocation.
+void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
+#ifdef MUL_MAT_ID
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SUM_EXPERTS) != 0) {
+        // the weighted sum over the slots is linear, so it can be taken before the reduction over the invocations
+        const FLOAT_TYPE w = expert_skip ? FLOAT_TYPE(0) : FLOAT_TYPE(data_fuse0[sum_expert_i0]);
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                sum_acc[j][n] += w * temp[j][n];
+            }
+        }
+        return;
+    }
+#endif
+    reduce_result_store(temp, d_offset, first_row, num_rows, tid);
+}
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows);
+
+// The mat-vec shaders call this from main() for the rows of their workgroup.
+void mmv_compute(const uint32_t first_row, const uint32_t num_rows) {
+#ifdef MUL_MAT_ID
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SUM_EXPERTS) != 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+                sum_acc[j][n] = FLOAT_TYPE(0);
+            }
+        }
+        for (uint e = 0; e < p.nei0; ++e) {
+            sum_expert_i0 = e;
+            compute_outputs(first_row, num_rows);
+        }
+        // the sum has no slot of its own: nothing to skip, and it is stored by row and token
+        expert_skip = false;
+        reduce_result_store(sum_acc, p.expert_i1 * p.batch_stride_d, first_row, num_rows, gl_LocalInvocationID.x);
+        return;
+    }
+#endif
+    compute_outputs(first_row, num_rows);
+}

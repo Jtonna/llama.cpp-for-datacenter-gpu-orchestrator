@@ -621,6 +621,10 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
 
 // scale_out*sigmoid(x) as the hc_post weights (qwen4exp graph without the 1/hc input scale)
 static constexpr std::initializer_list<ggml_op> hc_post_sigmoid_gate_pattern { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+// mat-vec -> scale -> silu of the leading rows (qwen4exp/dsv4 hyper-connection mixer: lo = silu(scale(W x)[0:n_lo]))
+static constexpr std::initializer_list<ggml_op> mul_mat_scale_view_silu_pattern { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
+// mat-vec, scalar gate mat-vec, sigmoid(gate), mat-vec * sigmoid, residual + that (the gated shared expert of qwen3next/qwen4exp)
+static constexpr std::initializer_list<ggml_op> mul_mat_gate_add_pattern { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
 
 static constexpr std::initializer_list<std::array<int, 3>> hc_post_sigmoid_gate_edges {
     { 1, 0, 0 }, // scale->src[0]   == sigmoid
@@ -1109,6 +1113,11 @@ struct vk_device_struct {
     ggml_backend_buffer_type buffer_type;
 
     bool disable_fusion;
+    bool disable_fusion_mat_vec_post; // GGML_VK_DISABLE_FUSION_MAT_VEC_POST: mat-vec + scale + silu chains
+    bool disable_fusion_mat_vec_glu;  // GGML_VK_DISABLE_FUSION_MAT_VEC_GLU: mat-vec (dense or by expert id) + split swiglu
+    bool disable_fusion_moe_sum;      // GGML_VK_DISABLE_FUSION_MOE_SUM: expert mat-vec + router weights + sum over the experts
+    bool disable_fusion_mat_vec_gate_add; // GGML_VK_DISABLE_FUSION_MAT_VEC_GATE_ADD: mat-vec * sigmoid(scalar gate mat-vec) + residual
+    bool disable_fusion_rms_norm_scale;   // GGML_VK_DISABLE_FUSION_RMS_NORM_SCALE: rms_norm + scale (the l2 norm of the delta-net q and k)
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
     std::map<std::string, uint64_t> fusion_counts;
@@ -1215,6 +1224,14 @@ typedef std::vector<vk_submission> vk_sequence;
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
+// post ops on the finished result, see mul_mat_vec_iface.glsl
+#define MAT_VEC_FUSION_FLAGS_POST_SCALE 0x80
+#define MAT_VEC_FUSION_FLAGS_GLU_GATE 0x100
+#define MAT_VEC_FUSION_FLAGS_GLU_UP 0x200
+#define MAT_VEC_FUSION_FLAGS_SILU_OUT 0x400
+#define MAT_VEC_FUSION_FLAGS_SUM_EXPERTS 0x800
+#define MAT_VEC_FUSION_FLAGS_POST_SIGMUL 0x1000
+#define MAT_VEC_FUSION_FLAGS_POST_ADD 0x2000
 
 struct vk_staging_memcpy {
     vk_staging_memcpy(void * _dst, const void * _src, size_t _n) : dst(_dst), src(_src), n(_n) {}
@@ -1425,6 +1442,10 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    // MAT_VEC_FUSION_FLAGS_POST_SCALE/_GLU_GATE/_GLU_UP/_SILU_OUT of the mat-vec chain being fused, 0 if none
+    uint32_t fused_mat_vec_post_flags {};
+    // RMS_NORM + SCALE: the scale factor folded into the norm, 0 if not fused
+    float fused_rms_norm_post_scale {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER
