@@ -1,0 +1,99 @@
+# Tests of the Potluck fork, on GitHub-hosted runners. Both jobs run .github/potluck/test.sh, the same script as a
+# local run (Docker, the pinned build image of the release build, CPU only, with RPC):
+#   fork additions: only the fork's regression tests (ctest label "potluck"), the quick check after an upstream sync
+#   full suite:     the whole ctest suite with the Python packages of the Python tests (CPU-only torch)
+# release.yml calls this workflow before it builds a release.
+name: potluck tests
+
+on:
+  push:
+    branches:
+      - potluck
+      - 'sync/**'
+  pull_request:
+    branches:
+      - potluck
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: potluck-tests-${{ github.workflow_ref }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
+
+jobs:
+  fork-additions:
+    name: fork additions (ctest -L potluck)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore the compiler cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ccache
+          key: potluck-ccache-fork-${{ github.sha }}
+          restore-keys: potluck-ccache-fork-
+
+      - name: Build and run the fork tests
+        env:
+          POTLUCK_CCACHE_DIR: ccache
+        run: |
+          start=$(date +%s)
+          status=0
+          bash .github/potluck/test.sh --potluck-only test-out || status=$?
+          echo "took $(( ($(date +%s) - start) / 60 )) min"
+          cat test-out/test-summary.txt
+          exit $status
+
+      - name: Keep the test logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: potluck-test-logs
+          path: test-out
+          if-no-files-found: warn
+          retention-days: 7
+
+  full-suite:
+    name: full suite (ctest)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore the compiler cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ccache
+          key: potluck-ccache-full-${{ github.sha }}
+          restore-keys: potluck-ccache-full-
+
+      - name: Build and run the full suite
+        env:
+          POTLUCK_CCACHE_DIR: ccache
+        run: |
+          start=$(date +%s)
+          status=0
+          bash .github/potluck/test.sh test-out || status=$?
+          echo "took $(( ($(date +%s) - start) / 60 )) min"
+          cat test-out/test-summary.txt
+          exit $status
+
+      - name: Keep the test logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: full-test-logs
+          path: test-out
+          if-no-files-found: warn
+          retention-days: 7

@@ -95,6 +95,44 @@ it the CUDA build), assembles the assets, creates the release as a draft, downlo
 the uploaded assets again and verifies them, and only then publishes it. A tag
 is released once; to rebuild, cut a new tag.
 
+### Tests
+
+The workflow `potluck tests` (`.github/workflows/potluck-tests.yml`) runs on
+every push to `potluck` and `sync/**`, on pull requests into `potluck`, and by
+hand (`gh workflow run potluck-tests.yml --ref <branch>`). Both of its jobs run
+`.github/potluck/test.sh` on GitHub-hosted runners, the same script as a local
+run: in the pinned build image of `linux-amd64-vulkan` it installs the same
+compiler toolchain from the same Ubuntu archive snapshot (no Vulkan SDK) and
+builds CPU-only with RPC. A compiler cache (ccache) is kept between runs.
+
+- `fork additions`: `test.sh --potluck-only`, only the regression tests for
+  the fork's own changes (ctest label `potluck`, `tests/potluck/`, described in
+  CHANGELOG_FOR_POTLUCK.md, Part 2, "Tests"). The quick check after an upstream
+  sync.
+- `full suite`: `test.sh`, the whole ctest suite with the Python packages the
+  Python tests need (`requirements/requirements-convert_hf_to_gguf.txt`,
+  CPU-only `torch`, `jinja2`): every test without the `potluck` label in
+  parallel, then the `potluck` label.
+
+The logs, JUnit files and `test-summary.txt` are kept as run artifacts. The
+same runs locally (Docker, no GPU):
+
+```sh
+.github/potluck/test.sh --potluck-only test-out   # the fork's tests only
+JOBS=8 .github/potluck/test.sh test-out           # the whole suite
+```
+
+Besides the snapshot, the full suite needs PyPI, download.pytorch.org and
+Hugging Face (two upstream tests download a small model and tokenizer files).
+When the snapshot service does not answer (it has returned 503 and 404 for
+hours at a time), the tests try the index four times (at most 3 minutes each,
+with pauses of 30 to 120 s) and the install once (at most 15 minutes), then
+install the toolchain from the live Ubuntu archive, the pinned versions where
+the archive still has them, and say so in `test-summary.txt`;
+`POTLUCK_TEST_STRICT_SNAPSHOT=1` turns this off. Release builds never fall
+back: `build-in-container.sh` installs from the snapshot only, so while it is
+down a release cannot be built.
+
 ### Rebuild an earlier source with a changed recipe
 
 A change to the build recipe alone (a toolchain pin, one more CUDA
@@ -118,7 +156,10 @@ The same setting also builds a source brought in by a merge: the Qwen4 change
 and `SOURCE_COMMIT` names `de949da2f`, so the programs report the tested commit
 as their llama build. Change 7 does the same with the merge of upstream
 `5e01c729d`: `SOURCE_COMMIT` names that merge commit (`1493b6c36`), whose
-tree is the llama code of the documentation commit after it.
+tree is the llama code of the documentation commit after it. The regression
+tests added after change 7 change the source (`tests/` and compile-time checks
+in `ggml/src/ggml-rpc/ggml-rpc.cpp`), so `SOURCE_COMMIT` is empty again and the
+next release builds its tagged commit.
 
 A dry run builds and assembles without publishing: start the workflow by hand
 (Actions, "Potluck llama release", "Run workflow") on any branch. The assets

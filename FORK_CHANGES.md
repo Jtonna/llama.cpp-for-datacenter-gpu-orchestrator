@@ -8,6 +8,8 @@ The fork changes three things:
 2. **Loader fixes.** Two data races that the parallel load introduced (a shared file position without mmap, an unlocked map lookup with mmap) are fixed.
 3. **Direct file load.** An `rpc-server` started with `--model-dir` reads its share from its own copy of the model file after a file identity check, with path confinement, bounded waits, a required mode and progress lines.
 
+Regression tests for these changes live in `tests/potluck/` (ctest label `potluck`), with compile-time checks of the RPC wire layout in `ggml/src/ggml-rpc/ggml-rpc.cpp`; the workflow `potluck tests` runs them on every push to `potluck` and `sync/**`.
+
 Until 2026-12-09 the fork also carried two upstream pull requests, [#32532](https://github.com/ggml-org/llama.cpp/pull/32532) (`rpc : add SUPPORTS_OP command`) and [#29791](https://github.com/ggml-org/llama.cpp/pull/29791) (`vulkan: add fp8 and scaled matmul support`). Both are merged upstream now, and the fork uses upstream's versions.
 
 Upstream base: [`5e01c729d7460409158a8b3c7e97c2056106d4de`](https://github.com/ggml-org/llama.cpp/commit/5e01c729d7460409158a8b3c7e97c2056106d4de) (2026-12-09), merged in. The RPC protocol version is 11.0.0, upstream's own; Potluck still runs host and workers from the same build. Build from the `potluck` branch.

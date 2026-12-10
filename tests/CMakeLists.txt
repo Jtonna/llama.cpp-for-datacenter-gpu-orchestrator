@@ -454,3 +454,8 @@ if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
+
+# Potluck fork: regression tests for the fork's own changes (label "potluck")
+if (GGML_RPC AND LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SERVER AND UNIX AND NOT GGML_BACKEND_DL)
+    add_subdirectory(potluck)
+endif()

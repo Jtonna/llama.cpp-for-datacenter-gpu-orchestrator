@@ -9,6 +9,7 @@
 #include <array>
 #include <chrono>
 #include <cinttypes>
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <thread>
@@ -147,6 +148,8 @@ enum rpc_dispatcher_flags : uint8_t {
     // rpc_msg_file_identity_rsp_ext (refusal reason). Second-version clients do not know the bit and keep sending the
     // plain request, which these servers still accept; to second-version servers new clients send the plain request.
     RPC_DISPATCHER_FLAGS_FILE_LOAD_TOTALS = 1 << 5,
+    // fork extension, first version: never set any more, but reserved so that upstream cannot reuse the bit
+    RPC_DISPATCHER_FLAGS_FORK_V1_RESERVED = 1 << 7,
 };
 
 struct rpc_msg_hello_rsp {
@@ -360,6 +363,54 @@ struct rpc_msg_graph_compute_req {
 };
 
 #pragma pack(pop)
+
+// fork wire layout guards. Deployed workers and stock peers depend on these numbers and sizes, so an upstream sync
+// that moves any of them must fail the build. After checking the change against upstream and the Potluck changelog
+// (CHANGELOG_FOR_POTLUCK.md, "Wire format"), update the numbers here.
+static_assert(RPC_PROTO_MAJOR_VERSION == 11 && RPC_PROTO_MINOR_VERSION == 0,
+              "upstream changed the RPC protocol version: re-check the fork commands and HELLO flags below");
+static_assert(RPC_CMD_SUPPORTS_OP == 23, "upstream renumbered its commands: the fork commands move with them");
+static_assert(RPC_CMD_SET_TENSOR_FILE == RPC_CMD_SUPPORTS_OP + 1 && RPC_CMD_SET_TENSOR_FILE == 24,
+              "RPC_CMD_SET_TENSOR_FILE must directly follow upstream's last command, RPC_CMD_SUPPORTS_OP");
+static_assert(RPC_CMD_FILE_IDENTITY == RPC_CMD_SUPPORTS_OP + 2 && RPC_CMD_FILE_IDENTITY == 25,
+              "RPC_CMD_FILE_IDENTITY must directly follow RPC_CMD_SET_TENSOR_FILE");
+static_assert(RPC_CMD_NONE == RPC_CMD_FILE_IDENTITY + 1 && RPC_CMD_COUNT == RPC_CMD_NONE + 1,
+              "a command was added after the fork commands: upstream commands go before them");
+static_assert(sizeof(rpc_msg_hello_rsp) == 4 + RPC_CONN_CAPS_SIZE && offsetof(rpc_msg_hello_rsp, flags) == 3,
+              "HELLO response layout changed: the fork flags live in its flags byte");
+static_assert(sizeof(rpc_msg_set_tensor_file_req) == sizeof(rpc_tensor) + 4*sizeof(uint64_t) + sizeof(uint32_t), "SET_TENSOR_FILE request layout");
+static_assert(sizeof(rpc_msg_set_tensor_file_rsp) == 1, "SET_TENSOR_FILE response layout");
+static_assert(sizeof(rpc_msg_file_identity_req) == 28 && sizeof(rpc_msg_file_identity_rsp) == 9, "FILE_IDENTITY layout");
+static_assert(sizeof(rpc_msg_file_identity_ext) == 16 && sizeof(rpc_msg_file_identity_rsp_ext) == 10, "extended FILE_IDENTITY layout");
+static_assert(RPC_FILE_IDENTITY_OK == 0 && RPC_FILE_IDENTITY_REFUSED == 1 && RPC_FILE_IDENTITY_SIZE_MISMATCH == 2 &&
+              RPC_FILE_IDENTITY_DIGEST_MISMATCH == 3, "FILE_IDENTITY reason codes are on the wire");
+static_assert(GGML_RPC_FILE_LOAD_OK == 0 && GGML_RPC_FILE_LOAD_NO_CAPABILITY == 1 && GGML_RPC_FILE_LOAD_REFUSED == 2 &&
+              GGML_RPC_FILE_LOAD_IDENTITY_MISMATCH == 3, "src/llama-model-loader.cpp maps these values to reason names");
+static_assert(RPC_DISPATCHER_FLAGS_SET_TENSOR_FILE == 0x40 && RPC_DISPATCHER_FLAGS_FILE_LOAD_TOTALS == 0x20 &&
+              RPC_DISPATCHER_FLAGS_FORK_V1_RESERVED == 0x80, "fork HELLO flag bits are on the wire");
+
+// Every HELLO flag must be listed in this switch. A flag that upstream adds fails the build until it is listed here
+// (-Wswitch is made an error), and a listed flag that reuses a fork bit fails it as a duplicate case value.
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wswitch"
+#endif
+static constexpr bool rpc_dispatcher_flag_is_fork(rpc_dispatcher_flags flag) {
+    switch (flag) {
+        case RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH:
+            return false;
+        case RPC_DISPATCHER_FLAGS_SET_TENSOR_FILE:
+        case RPC_DISPATCHER_FLAGS_FILE_LOAD_TOTALS:
+        case RPC_DISPATCHER_FLAGS_FORK_V1_RESERVED:
+            return true;
+    }
+    return false;
+}
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+static_assert(rpc_dispatcher_flag_is_fork(RPC_DISPATCHER_FLAGS_SET_TENSOR_FILE) &&
+              !rpc_dispatcher_flag_is_fork(RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH), "HELLO flag table");
 
 // request and response types of the commands with fixed-size requests, void when there is no response
 template <rpc_cmd cmd> struct rpc_msg_types;

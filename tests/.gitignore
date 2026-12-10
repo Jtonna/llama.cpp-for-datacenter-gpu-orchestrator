@@ -3,6 +3,7 @@
 !snapshots/
 !fusion/
 !llama-context/
+!potluck/
 *.o
 ggml-common.h
 **/*.swp

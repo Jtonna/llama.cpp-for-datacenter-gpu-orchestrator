@@ -1,0 +1,871 @@
+#!/usr/bin/env python3
+# Regression tests for the Potluck fork's own changes (CHANGELOG_FOR_POTLUCK.md): parallel upload to RPC workers,
+# the two loader race fixes and direct file load. Every case starts real ggml-rpc-server workers and a llama-server
+# host on 127.0.0.1 (ports 51000-60999) and checks the outputs, log tokens and exit codes that Potluck relies on.
+# Registered with ctest under the label "potluck" (tests/potluck/CMakeLists.txt); one case per run:
+#
+#   potluck_tests.py --server BIN --rpc-server BIN --seek-stall LIB --work DIR CASE
+#
+# The test model is generated (make_model.py) unless POTLUCK_TEST_MODEL names a real GGUF model for a heavier run.
+# Linux only (SIGSTOP, LD_PRELOAD, symlinks).
+
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Callable
+
+HERE = Path(__file__).resolve().parent
+
+# RPC wire constants (ggml/src/ggml-rpc/ggml-rpc.cpp). They are written out here on purpose: if a sync moves them,
+# these tests fail like a worker of the previous build would.
+CMD_ALLOC_BUFFER = 0
+CMD_SET_TENSOR = 6
+CMD_SET_TENSOR_HASH = 7
+CMD_HELLO = 14
+CMD_SET_TENSOR_2D = 18
+CMD_SET_TENSOR_FILE = 24
+CMD_FILE_IDENTITY = 25
+TENSOR_DATA_CMDS = {CMD_SET_TENSOR, CMD_SET_TENSOR_HASH, CMD_SET_TENSOR_2D}
+RPC_CONN_CAPS_SIZE = 24
+# rpc_tensor.name: offset and size inside the packed struct (GGML_MAX_SRC 10, GGML_MAX_OP_PARAMS 64, GGML_MAX_NAME 64);
+# the requests in TENSOR_DATA_CMDS start with an rpc_tensor
+RPC_TENSOR_NAME_OFFSET = 228
+RPC_TENSOR_NAME_SIZE = 64
+FLAG_SET_TENSOR_FILE = 1 << 6
+FLAG_FILE_LOAD_TOTALS = 1 << 5
+FLAG_FORK_V1 = 1 << 7
+REASON_OK, REASON_REFUSED, REASON_SIZE_MISMATCH, REASON_DIGEST_MISMATCH = 0, 1, 2, 3
+
+PROMPT = [1, 300, 301, 302, 303, 304, 305, 306]
+N_PREDICT = 16
+MiB = 1024 * 1024
+
+RE_DONE = re.compile(r"\[file_load\] done bytes=(\d+) total=(\d+) tensors=(\d+) tensors_total=(\d+) elapsed_ms=\d+(?: digest=([0-9a-f]{16}))?")
+RE_REQUIRED = re.compile(r"^rpc_file_load_required: endpoint=(\S+) file=(\S+) reason=(\w+)", re.M)
+RE_TIMEOUT = re.compile(r"rpc_file_load_timeout: endpoint=(\S+) command=(\w+) timeout_s=(\d+)")
+
+
+class TestFailure(Exception):
+    pass
+
+
+def check(cond: bool, msg: str) -> None:
+    if not cond:
+        raise TestFailure(msg)
+
+
+def recv_exact(sock: socket.socket, n: int) -> bytes | None:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return bytes(buf)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# processes
+
+class Proc:
+    # variables of the fork that a test sets explicitly; inherited values are dropped
+    SCRUB = ("LLAMA_RPC_FILE_LOAD", "GGML_RPC_FILE_LOAD_TIMEOUT", "GGML_RPC_FILE_LOAD_DIGEST", "LD_PRELOAD", "LLAMA_ARG_RPC")
+
+    def __init__(self, name: str, argv: list[str], log: Path, env: dict[str, str] | None = None):
+        self.name = name
+        self.log = log
+        self.argv = argv
+        full_env = {k: v for k, v in os.environ.items() if k not in self.SCRUB}
+        full_env.update(env or {})
+        self.fh = open(log, "wb")
+        self.p = subprocess.Popen(argv, stdout=self.fh, stderr=subprocess.STDOUT, env=full_env, start_new_session=True)
+        self.pid = self.p.pid
+
+    def text(self) -> str:
+        if not self.fh.closed:
+            self.fh.flush()
+        return self.log.read_text(errors="replace")
+
+    def alive(self) -> bool:
+        return self.p.poll() is None
+
+    def stop(self) -> None:
+        if self.alive():
+            try:
+                os.kill(self.pid, signal.SIGCONT)
+                self.p.terminate()
+                self.p.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait()
+            except ProcessLookupError:
+                pass
+        self.fh.close()
+
+
+class Harness:
+    def __init__(self, args: argparse.Namespace, case: str):
+        self.server_bin = args.server
+        self.rpc_bin = args.rpc_server
+        self.seek_stall = args.seek_stall
+        self.root = Path(args.work).resolve()
+        self.dir = self.root / case
+        shutil.rmtree(self.dir, ignore_errors=True)
+        self.dir.mkdir(parents=True)
+        self.procs: list[Proc] = []
+        self.proxies: list[Proxy] = []
+        self.ports_used: set[int] = set()
+        self.n = 0
+        env_model = os.environ.get("POTLUCK_TEST_MODEL")
+        self.model = Path(env_model).resolve() if env_model else self.root / "potluck-test-model.gguf"
+
+    # ports above 51000 on 127.0.0.1 only
+    def port(self) -> int:
+        for _ in range(500):
+            p = random.randint(51000, 60999)
+            if p in self.ports_used:
+                continue
+            s = socket.socket()
+            try:
+                s.bind(("127.0.0.1", p))
+            except OSError:
+                continue
+            finally:
+                s.close()
+            self.ports_used.add(p)
+            return p
+        raise RuntimeError("no free port")
+
+    def logpath(self, name: str) -> Path:
+        self.n += 1
+        return self.dir / f"{self.n:02d}-{name}.log"
+
+    def cleanup(self) -> None:
+        for p in reversed(self.procs):
+            p.stop()
+        for x in self.proxies:
+            x.close()
+
+    def dump_logs(self) -> None:
+        for p in self.procs:
+            print(f"----- {p.name}: {' '.join(p.argv)}")
+            lines = p.text().splitlines()
+            for line in lines[-60:]:
+                print("  " + line)
+
+    # ---- workers
+
+    def worker(self, model_dir: Path | None = None, env: dict[str, str] | None = None, name: str = "worker") -> "Worker":
+        port = self.port()
+        argv = [self.rpc_bin, "-H", "127.0.0.1", "-p", str(port), "-t", "2"]
+        if model_dir is not None:
+            argv += ["-m", str(model_dir)]
+        proc = Proc(name, argv, self.logpath(name), env)
+        self.procs.append(proc)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            check(proc.alive(), f"{name} exited at start:\n{proc.text()}")
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            raise TestFailure(f"{name} did not listen on {port}")
+        return Worker(proc, port)
+
+    def proxy(self, w: "Worker", **kw) -> "Proxy":
+        x = Proxy(self.port(), w.port, **kw)
+        self.proxies.append(x)
+        return x
+
+    # ---- host
+
+    def host(self, endpoints: list[int], env: dict[str, str] | None = None, extra: list[str] | None = None,
+             name: str = "host", preload: str | None = None) -> "Host":
+        port = self.port()
+        argv = [self.server_bin, "-m", str(self.model), "--host", "127.0.0.1", "--port", str(port),
+                "-c", "256", "-np", "1", "-t", "2", "-ngl", "99", "-fit", "off", "--no-webui", "-lv", "4"]
+        if endpoints:
+            argv += ["--rpc", ",".join(f"127.0.0.1:{p}" for p in endpoints), "-ts", ",".join("1" for _ in endpoints)]
+        argv += extra or []
+        full_env = dict(env or {})
+        if preload:
+            full_env["LD_PRELOAD"] = preload
+        proc = Proc(name, argv, self.logpath(name), full_env)
+        self.procs.append(proc)
+        return Host(proc, port)
+
+
+class Worker:
+    def __init__(self, proc: Proc, port: int):
+        self.proc = proc
+        self.port = port
+
+    def done_lines(self) -> list[tuple[int, int, int, int, str | None]]:
+        return [(int(m[0]), int(m[1]), int(m[2]), int(m[3]), m[4] or None) for m in RE_DONE.findall(self.proc.text())]
+
+
+class Host:
+    def __init__(self, proc: Proc, port: int):
+        self.proc = proc
+        self.port = port
+
+    def wait_ready(self, timeout: float = 300) -> None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not self.proc.alive():
+                raise TestFailure(f"llama-server exited with {self.proc.p.returncode} before it was ready")
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=2) as r:
+                    if r.status == 200:
+                        return
+            except (urllib.error.URLError, OSError):
+                pass
+            time.sleep(0.2)
+        raise TestFailure("llama-server was not ready in time")
+
+    def wait_exit(self, timeout: float = 120) -> int:
+        """For a load that must fail: the exit code, or a failure as soon as the server is ready instead."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            rc = self.proc.p.poll()
+            if rc is not None:
+                return rc
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=2) as r:
+                    if r.status == 200:
+                        raise TestFailure("llama-server loaded the model; the load should have failed")
+            except (urllib.error.URLError, OSError):
+                pass
+            time.sleep(0.2)
+        raise TestFailure("llama-server did not exit in time")
+
+    def complete(self) -> dict:
+        body = {"prompt": PROMPT, "n_predict": N_PREDICT, "temperature": 0, "seed": 42, "cache_prompt": False,
+                "n_probs": 4, "return_tokens": True}
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/completion", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=300) as r:
+            res = json.load(r)
+        return {"tokens": res.get("tokens"), "content": res.get("content"),
+                "probs": res.get("completion_probabilities")}
+
+    def stop(self) -> None:
+        self.proc.stop()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# a TCP proxy in front of a worker that parses the client's RPC requests (| cmd u8 | size u64 | data |)
+
+class Proxy:
+    def __init__(self, port: int, target: int, hold_after: int | None = None, on_cmd: Callable[[int], None] | None = None):
+        self.port = port
+        self.target = target
+        self.hold_after = hold_after
+        self.on_cmd = on_cmd
+        self.lock = threading.Lock()
+        self.frames: collections.Counter[int] = collections.Counter()
+        self.tensor_bytes = 0
+        # model weights (tensor names ending in ".weight") whose data went over this connection; graph inputs that
+        # the scheduler copies to a worker before a computation are not weights
+        self.weight_uploads: list[str] = []
+        self.held = threading.Event()
+        self.release = threading.Event()
+        self.socks: list[socket.socket] = []
+        self.ls = socket.socket()
+        self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # a small receive buffer, so a held connection stops the sender soon
+        self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+        self.ls.bind(("127.0.0.1", port))
+        self.ls.listen(8)
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def close(self) -> None:
+        self.release.set()
+        for s in [self.ls] + self.socks:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                c, _ = self.ls.accept()
+            except OSError:
+                return
+            try:
+                u = socket.create_connection(("127.0.0.1", self.target))
+            except OSError:
+                c.close()
+                continue
+            for s in (c, u):
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.socks += [c, u]
+            threading.Thread(target=self._c2s, args=(c, u), daemon=True).start()
+            threading.Thread(target=self._s2c, args=(u, c), daemon=True).start()
+
+    @staticmethod
+    def _shut(*socks: socket.socket) -> None:
+        for s in socks:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def _s2c(self, u: socket.socket, c: socket.socket) -> None:
+        try:
+            while True:
+                data = u.recv(1 << 16)
+                if not data:
+                    break
+                c.sendall(data)
+        except OSError:
+            pass
+        self._shut(u, c)
+
+    def _c2s(self, c: socket.socket, u: socket.socket) -> None:
+        try:
+            while True:
+                hdr = recv_exact(c, 9)
+                if hdr is None:
+                    break
+                cmd, size = struct.unpack("<BQ", hdr)
+                if self.on_cmd:
+                    self.on_cmd(cmd)
+                with self.lock:
+                    self.frames[cmd] += 1
+                u.sendall(hdr)
+                left = size
+                if cmd in TENSOR_DATA_CMDS and size >= RPC_TENSOR_NAME_OFFSET + RPC_TENSOR_NAME_SIZE:
+                    head = recv_exact(c, RPC_TENSOR_NAME_OFFSET + RPC_TENSOR_NAME_SIZE)
+                    if head is None:
+                        raise OSError("client closed mid-request")
+                    name = head[RPC_TENSOR_NAME_OFFSET:].split(b"\0")[0].decode(errors="replace")
+                    if name.endswith(".weight"):
+                        with self.lock:
+                            self.weight_uploads.append(name)
+                    u.sendall(head)
+                    left -= len(head)
+                while left > 0:
+                    if cmd in TENSOR_DATA_CMDS and self.hold_after is not None and self.tensor_bytes >= self.hold_after:
+                        self.held.set()
+                        self.release.wait()
+                    data = c.recv(min(left, 1 << 16))
+                    if not data:
+                        raise OSError("client closed mid-request")
+                    u.sendall(data)
+                    left -= len(data)
+                    if cmd in TENSOR_DATA_CMDS:
+                        with self.lock:
+                            self.tensor_bytes += len(data)
+        except OSError:
+            pass
+        self._shut(c, u)
+
+    def weights_sent(self) -> list[str]:
+        with self.lock:
+            return list(self.weight_uploads)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# raw RPC client and the file identity digest (rpc_file_digest), for the wire level cases
+
+FNV_BASIS = 0xcbf29ce484222325
+FNV_PRIME = 0x100000001b3
+MASK64 = (1 << 64) - 1
+
+
+def fnv1a(data: bytes, h: int = FNV_BASIS) -> int:
+    for b in data:
+        h = ((h ^ b) * FNV_PRIME) & MASK64
+    return h
+
+
+def gguf_data_offset(path: Path) -> int:
+    sys.path.insert(0, str(HERE.parents[1] / "gguf-py"))
+    import gguf  # noqa: E402
+    return int(gguf.GGUFReader(str(path)).data_offset)
+
+
+def file_digest(path: Path, head_size: int) -> int:
+    size = path.stat().st_size
+    h = fnv1a(struct.pack("<Q", size))
+    h = fnv1a(struct.pack("<Q", head_size), h)
+    with open(path, "rb") as f:
+        h = fnv1a(f.read(head_size), h)
+        block = min(size, 64 * 1024)
+        for i in range(64):
+            f.seek((size - block) * i // 63)
+            h = fnv1a(f.read(block), h)
+    return h
+
+
+class RawRpc:
+    def __init__(self, port: int):
+        self.s = socket.create_connection(("127.0.0.1", port), timeout=30)
+
+    def call(self, cmd: int, payload: bytes, rsp_size: int) -> bytes | None:
+        self.s.sendall(struct.pack("<BQ", cmd, len(payload)) + payload)
+        hdr = recv_exact(self.s, 8)
+        if hdr is None:
+            return None
+        (n,) = struct.unpack("<Q", hdr)
+        check(n == rsp_size, f"command {cmd}: response of {n} bytes, expected {rsp_size}")
+        return recv_exact(self.s, n)
+
+    def hello(self) -> tuple[int, int, int, int]:
+        rsp = self.call(CMD_HELLO, bytes(RPC_CONN_CAPS_SIZE), 4 + RPC_CONN_CAPS_SIZE)
+        check(rsp is not None, "no HELLO response")
+        return rsp[0], rsp[1], rsp[2], rsp[3]
+
+    def file_identity(self, path: bytes, file_size: int, head_size: int, digest: int,
+                      totals: tuple[int, int] | None = (1, 1)) -> tuple[int, int, int | None] | None:
+        req = struct.pack("<QQQI", file_size, head_size, digest, len(path)) + path
+        if totals is not None:
+            rsp = self.call(CMD_FILE_IDENTITY, req + struct.pack("<QQ", *totals), 10)
+            return None if rsp is None else struct.unpack("<BQB", rsp)
+        rsp = self.call(CMD_FILE_IDENTITY, req, 9)
+        return None if rsp is None else struct.unpack("<BQ", rsp) + (None,)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# shared steps
+
+def reference(h: Harness) -> dict:
+    ref = json.loads((h.root / "reference.json").read_text())
+    check(ref["model"] == str(h.model) and ref["size"] == h.model.stat().st_size,
+          "reference.json is for another model; run the reference case first")
+    return ref["output"]
+
+
+def model_dir_with_copy(h: Harness, name: str) -> Path:
+    d = h.dir / name
+    d.mkdir()
+    try:
+        os.link(h.model, d / h.model.name)
+    except OSError:
+        shutil.copyfile(h.model, d / h.model.name)
+    return d
+
+
+def mismatched_dir(h: Harness, name: str) -> Path:
+    # same file name and size, one byte changed inside a block the identity check samples (block 32 of 64)
+    d = h.dir / name
+    d.mkdir()
+    dst = d / h.model.name
+    shutil.copyfile(h.model, dst)
+    size = dst.stat().st_size
+    off = (size - 64 * 1024) * 32 // 63 + 1000
+    check(off > gguf_data_offset(h.model), "test model too small for the mismatch case")
+    with open(dst, "r+b") as f:
+        f.seek(off)
+        b = f.read(1)
+        f.seek(off)
+        f.write(bytes([b[0] ^ 0xff]))
+    return d
+
+
+def load_and_compare(h: Harness, endpoints: list[int], ref: dict, env: dict[str, str], extra: list[str] | None = None,
+                     preload: str | None = None, name: str = "host") -> Host:
+    host = h.host(endpoints, env=env, extra=extra, preload=preload, name=name)
+    host.wait_ready()
+    out = host.complete()
+    check(out == ref, f"{name}: output differs from the local reference\n  got: {out['tokens']}\n  ref: {ref['tokens']}")
+    return host
+
+
+def expect_required_failure(h: Harness, host: Host, endpoint: int, reason: str) -> None:
+    rc = host.wait_exit()
+    log = host.proc.text()
+    lines = RE_REQUIRED.findall(log)
+    check(rc == 1, f"llama-server exit code {rc}, expected 1")
+    check(len(lines) == 1, f"expected one rpc_file_load_required line, got {lines}")
+    ep, path, why = lines[0]
+    check(ep == f"127.0.0.1:{endpoint}", f"rpc_file_load_required names endpoint {ep}, expected 127.0.0.1:{endpoint}")
+    check(path == str(h.model), f"rpc_file_load_required names file {path}, expected {h.model}")
+    check(why == reason, f"reason={why}, expected reason={reason}")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# cases
+
+CASES: dict[str, Callable[[Harness], None]] = {}
+
+
+def case(name: str):
+    def reg(fn):
+        CASES[name] = fn
+        return fn
+    return reg
+
+
+@case("model")
+def c_model(h: Harness) -> None:
+    """Generates the test model (skipped when POTLUCK_TEST_MODEL is set)."""
+    if os.environ.get("POTLUCK_TEST_MODEL"):
+        check(h.model.is_file(), f"POTLUCK_TEST_MODEL={h.model} is not a file")
+        return
+    subprocess.run([sys.executable, str(HERE / "make_model.py"), str(h.model)], check=True)
+
+
+@case("reference")
+def c_reference(h: Harness) -> None:
+    """The model run on the CPU alone, without RPC: the output every other case must reproduce."""
+    host = h.host([], name="local")
+    host.wait_ready()
+    out = host.complete()
+    out2 = host.complete()
+    check(out == out2, "local output differs between two requests")
+    check(out["tokens"] and len(out["tokens"]) == N_PREDICT, f"unexpected local output {out}")
+    (h.root / "reference.json").write_text(json.dumps({"model": str(h.model), "size": h.model.stat().st_size, "output": out}))
+    print("reference tokens:", out["tokens"])
+
+
+@case("rpc-hello-flags")
+def c_hello_flags(h: Harness) -> None:
+    """HELLO: version 11.0, bits 1<<6 and 1<<5 set only with --model-dir, the retired 1<<7 never."""
+    with_dir = h.worker(model_dir_with_copy(h, "models"), name="worker-dir")
+    without = h.worker(name="worker-plain")
+    major, minor, _, flags = RawRpc(with_dir.port).hello()
+    check((major, minor) == (11, 0), f"protocol {major}.{minor}, expected 11.0")
+    check(flags & (FLAG_SET_TENSOR_FILE | FLAG_FILE_LOAD_TOTALS | FLAG_FORK_V1) == FLAG_SET_TENSOR_FILE | FLAG_FILE_LOAD_TOTALS,
+          f"flags {flags:#04x} with --model-dir, expected bits 0x40 and 0x20 and not 0x80")
+    _, _, _, flags = RawRpc(without.port).hello()
+    check(flags & 0xe0 == 0, f"flags {flags:#04x} without --model-dir, expected none of 0xe0")
+
+
+@case("rpc-path-confinement")
+def c_path_confinement(h: Harness) -> None:
+    """FILE_IDENTITY path rules: only trailing components looked up inside --model-dir; '..', '.', empty and NUL
+    paths refused; symlinks resolved before the containment check; refusals keep the connection; reason codes."""
+    d = model_dir_with_copy(h, "models")
+    (d / "sub").mkdir()
+    outside = h.dir / "outside"
+    outside.mkdir()
+    shutil.copyfile(h.model, outside / "escape.gguf")
+    os.symlink(outside / "escape.gguf", d / "escape.gguf")
+    os.symlink(d / h.model.name, d / "inside-link.gguf")
+    w = h.worker(d)
+    name = h.model.name.encode()
+    size = h.model.stat().st_size
+    head = gguf_data_offset(h.model)
+    digest = file_digest(h.model, head)
+
+    rpc = RawRpc(w.port)
+    rpc.hello()
+    cases = [
+        (name, True, "plain file name"),
+        (b"/mnt/elsewhere/" + name, True, "absolute client path, trailing component found inside the folder"),
+        (b"inside-link.gguf", True, "symlink to a file inside the folder"),
+        (b"", False, "empty path"),
+        (b"sub/../" + name, False, "'..' component, even though it resolves inside the folder"),
+        (b"../" + d.name.encode() + b"/" + name, False, "'..' component leading out"),
+        (b"/mnt/./" + name, False, "'.' component"),
+        (name + b"/", False, "trailing separator (empty component)"),
+        (name + b"\0.txt", False, "NUL byte"),
+        (b"escape.gguf", False, "symlink to a file outside the folder"),
+        (str(outside / "escape.gguf").encode(), False, "absolute path of the outside file"),
+        (b"/etc/passwd", False, "file not inside the folder"),
+        (b"sub", False, "a directory"),
+    ]
+    for path, ok, what in cases:
+        r = rpc.file_identity(path, size, head, digest)
+        check(r is not None, f"{what}: connection closed")
+        result, _, reason = r
+        if ok:
+            check(result == 1 and reason == REASON_OK, f"{what} ({path!r}): expected accepted, got result={result} reason={reason}")
+        else:
+            check(result == 0 and reason == REASON_REFUSED, f"{what} ({path!r}): expected refused, got result={result} reason={reason}")
+    r = rpc.file_identity(name, size + 1, head, digest)
+    check(r is not None and r[0] == 0 and r[2] == REASON_SIZE_MISMATCH, f"size mismatch: {r}")
+    r = rpc.file_identity(name, size, head, digest ^ 1)
+    check(r is not None and r[0] == 0 and r[2] == REASON_DIGEST_MISMATCH and r[1] == digest,
+          f"digest mismatch: {r}, the worker must answer reason 3 and its own digest {digest:016x}")
+    r = rpc.file_identity(name, size, head, digest, totals=None)
+    check(r is not None and r[0] == 1 and r[1] == digest, f"plain (second-version) request: {r}")
+    # a malformed request (path_len beyond the message) closes the connection
+    bad = struct.pack("<QQQI", size, head, digest, 100) + name
+    rpc.s.sendall(struct.pack("<BQ", CMD_FILE_IDENTITY, len(bad)) + bad)
+    check(recv_exact(rpc.s, 1) is None, "malformed FILE_IDENTITY did not close the connection")
+    check(w.proc.alive(), "worker died")
+    log = w.proc.text()
+    check("\0" not in log, "the worker logged a NUL byte from a client path")
+
+
+def parallel_concurrency(h: Harness, load_mode: str) -> None:
+    ref = reference(h)
+    workers = [h.worker(name=f"worker{i}") for i in range(3)]
+    hold = 1 * MiB
+    proxies = [h.proxy(w, hold_after=hold) for w in workers]
+    host = h.host([x.port for x in proxies], env={"LLAMA_RPC_FILE_LOAD": "0"}, extra=["-lm", load_mode])
+    deadline = time.time() + 60
+    while time.time() < deadline and not all(x.held.is_set() for x in proxies):
+        check(host.proc.alive(), "llama-server exited during the load")
+        time.sleep(0.05)
+    held = [x.held.is_set() for x in proxies]
+    sent = [x.tensor_bytes for x in proxies]
+    for x in proxies:
+        x.release.set()
+    check(all(held), f"not every worker received tensor data while the others were held (held={held}, bytes={sent}): "
+                     f"the host sends the workers' shares one after another")
+    host.wait_ready()
+    out = host.complete()
+    check(out == ref, f"output differs from the local reference\n  got: {out['tokens']}\n  ref: {ref['tokens']}")
+
+
+@case("parallel-upload-concurrent-mmap")
+def c_parallel_concurrent_mmap(h: Harness) -> None:
+    """Change 1, mmap path: every worker receives tensor data while the others' connections are held."""
+    parallel_concurrency(h, "mmap")
+
+
+@case("parallel-upload-concurrent-no-mmap")
+def c_parallel_concurrent_nommap(h: Harness) -> None:
+    """Change 1, load without mmap (one thread per context, blocking sends): same check."""
+    parallel_concurrency(h, "none")
+
+
+@case("parallel-upload-output")
+def c_parallel_output(h: Harness) -> None:
+    """Change 1: three CPU workers, socket upload, output identical to the local run on three loads."""
+    ref = reference(h)
+    workers = [h.worker(name=f"worker{i}") for i in range(3)]
+    for i in range(3):
+        host = load_and_compare(h, [w.port for w in workers], ref, {"LLAMA_RPC_FILE_LOAD": "0"}, name=f"host{i}")
+        host.stop()
+
+
+@case("loader-race-no-mmap")
+def c_loader_race_nommap(h: Harness) -> None:
+    """Change 2, non-mmap race: every seek of the host stalls (LD_PRELOAD), so seek and read that are not one
+    locked step read another tensor's bytes. Three loads must all give the reference output."""
+    ref = reference(h)
+    workers = [h.worker(name=f"worker{i}") for i in range(3)]
+    for i in range(3):
+        host = load_and_compare(h, [w.port for w in workers], ref, {"LLAMA_RPC_FILE_LOAD": "0"},
+                                extra=["-lm", "none"], preload=h.seek_stall, name=f"host{i}")
+        host.stop()
+        check("potluck-seek-stall: active" in host.proc.text(), "the seek stall library was not loaded")
+
+
+@case("loader-race-mmap")
+def c_loader_race_mmap(h: Harness) -> None:
+    """Change 2, mmap race (unlocked lookup of the async upload table): five loads with three workers must all
+    give the reference output. Without ThreadSanitizer this only catches a race that corrupts or crashes."""
+    ref = reference(h)
+    workers = [h.worker(name=f"worker{i}") for i in range(3)]
+    for i in range(5):
+        host = load_and_compare(h, [w.port for w in workers], ref, {"LLAMA_RPC_FILE_LOAD": "0"},
+                                extra=["-lm", "mmap"], name=f"host{i}")
+        host.stop()
+
+
+@case("file-load-required")
+def c_file_load_required(h: Harness) -> None:
+    """Changes 3-4, required mode: every worker reads its whole share itself, no tensor data on the sockets,
+    final load_progress line exactly once, output identical to the local run."""
+    ref = reference(h)
+    d = model_dir_with_copy(h, "models")
+    workers = [h.worker(d, name=f"worker{i}") for i in range(3)]
+    proxies = [h.proxy(w) for w in workers]
+    host = load_and_compare(h, [x.port for x in proxies], ref, {"LLAMA_RPC_FILE_LOAD": "required"})
+    log = host.proc.text()
+    check(log.count("load_progress: fraction=1.00") == 1,
+          f"'load_progress: fraction=1.00' logged {log.count('load_progress: fraction=1.00')} times, expected once")
+    check("load_progress: fraction=" in log.split("load_progress: fraction=1.00")[0], "no load_progress line before the final one")
+    check(not RE_REQUIRED.search(log), "rpc_file_load_required in a successful load")
+    for i, (w, x) in enumerate(zip(workers, proxies)):
+        done = w.done_lines()
+        check(len(done) == 1, f"worker{i}: expected one '[file_load] done' line, got {done}")
+        b, total, t, t_total, _ = done[0]
+        check(t > 0 and t == t_total and b == total, f"worker{i}: done bytes={b} total={total} tensors={t} tensors_total={t_total}")
+        check(x.frames[CMD_FILE_IDENTITY] == 1, f"worker{i}: {x.frames[CMD_FILE_IDENTITY]} FILE_IDENTITY requests")
+        check(x.frames[CMD_SET_TENSOR_FILE] == t, f"worker{i}: {x.frames[CMD_SET_TENSOR_FILE]} SET_TENSOR_FILE requests, {t} tensors loaded")
+        check(not x.weights_sent(), f"worker{i}: weights sent over the socket: {x.weights_sent()[:5]}")
+
+
+@case("file-load-no-capability")
+def c_no_capability(h: Harness) -> None:
+    """Required mode, a worker without --model-dir: reason=no_capability, exit 1, no buffer allocated and no tensor data sent."""
+    d = model_dir_with_copy(h, "models")
+    good = h.worker(d, name="worker-dir")
+    plain = h.worker(name="worker-plain")
+    xg, xp = h.proxy(good), h.proxy(plain)
+    host = h.host([xg.port, xp.port], env={"LLAMA_RPC_FILE_LOAD": "required"})
+    expect_required_failure(h, host, xp.port, "no_capability")
+    for x in (xg, xp):
+        check(x.frames[CMD_ALLOC_BUFFER] == 0, "a buffer was allocated before the capability check failed")
+        check(sum(x.frames[c] for c in TENSOR_DATA_CMDS | {CMD_SET_TENSOR_FILE}) == 0, "tensor data was sent")
+
+
+def required_identity_failure(h: Harness, bad_dir: Path, reason: str) -> None:
+    good = h.worker(model_dir_with_copy(h, "models"), name="worker-good")
+    bad = h.worker(bad_dir, name="worker-bad")
+    xg, xb = h.proxy(good), h.proxy(bad)
+    host = h.host([xg.port, xb.port], env={"LLAMA_RPC_FILE_LOAD": "required"})
+    expect_required_failure(h, host, xb.port, reason)
+    for x in (xg, xb):
+        check(sum(x.frames[c] for c in TENSOR_DATA_CMDS | {CMD_SET_TENSOR_FILE}) == 0, "tensor data was sent or requested")
+
+
+@case("file-load-refused")
+def c_refused(h: Harness) -> None:
+    """Required mode, the file is not inside the worker's --model-dir: reason=refused, exit 1, no tensor data sent."""
+    empty = h.dir / "empty"
+    empty.mkdir()
+    required_identity_failure(h, empty, "refused")
+
+
+@case("file-load-identity-mismatch")
+def c_identity_mismatch(h: Harness) -> None:
+    """Required mode, same name and size but different sampled content: reason=identity_mismatch, exit 1."""
+    required_identity_failure(h, mismatched_dir(h, "mismatch"), "identity_mismatch")
+
+
+@case("file-load-fallback")
+def c_fallback(h: Harness) -> None:
+    """Default mode: a matching worker reads its share itself; a mismatching one and one without --model-dir get
+    theirs over the socket; the output is still identical to the local run."""
+    ref = reference(h)
+    ok = h.worker(model_dir_with_copy(h, "models"), name="worker-ok")
+    mism = h.worker(mismatched_dir(h, "mismatch"), name="worker-mismatch")
+    plain = h.worker(name="worker-plain")
+    xo, xm, xp = h.proxy(ok), h.proxy(mism), h.proxy(plain)
+    host = load_and_compare(h, [xo.port, xm.port, xp.port], ref, {})
+    log = host.proc.text()
+    check(not RE_REQUIRED.search(log), "rpc_file_load_required outside required mode")
+    check(re.search(rf"127\.0\.0\.1:{xm.port}: reason=identity_mismatch, uploading", log) is not None,
+          "no fallback warning for the mismatching worker")
+    check(xo.frames[CMD_SET_TENSOR_FILE] > 0 and not xo.weights_sent(), "the matching worker did not read its whole share itself")
+    for name, x in (("mismatching", xm), ("plain", xp)):
+        check(x.frames[CMD_SET_TENSOR_FILE] == 0 and len(x.weights_sent()) > 0, f"the {name} worker did not get its share over the socket")
+    check(len(ok.done_lines()) == 1 and not mism.done_lines() and not plain.done_lines(), "unexpected [file_load] done lines")
+
+
+@case("file-load-timeout")
+def c_timeout(h: Harness) -> None:
+    """A worker stopped with SIGSTOP when the file identity check, then the first file read, reaches it: the host
+    aborts with rpc_file_load_timeout after GGML_RPC_FILE_LOAD_TIMEOUT (2 s) plus 1 s per 8 MiB."""
+    d = model_dir_with_copy(h, "models")
+    head = gguf_data_offset(h.model)
+    for stall_cmd, name in ((CMD_FILE_IDENTITY, "FILE_IDENTITY"), (CMD_SET_TENSOR_FILE, "SET_TENSOR_FILE")):
+        other = h.worker(d, name=f"worker-ok-{name}")
+        stalled = h.worker(d, name=f"worker-stalled-{name}")
+        stopped_at: list[float] = []
+
+        def on_cmd(cmd: int, pid: int = stalled.proc.pid, want: int = stall_cmd) -> None:
+            if cmd == want and not stopped_at:
+                os.kill(pid, signal.SIGSTOP)
+                stopped_at.append(time.time())
+
+        xo, xs = h.proxy(other), h.proxy(stalled, on_cmd=on_cmd)
+        host = h.host([xo.port, xs.port], env={"LLAMA_RPC_FILE_LOAD": "required", "GGML_RPC_FILE_LOAD_TIMEOUT": "2"},
+                      name=f"host-{name}")
+        rc = host.wait_exit(timeout=60)
+        elapsed = time.time() - stopped_at[0] if stopped_at else -1
+        os.kill(stalled.proc.pid, signal.SIGCONT)
+        check(bool(stopped_at), f"{name} never reached the worker")
+        check(rc == -signal.SIGABRT, f"{name}: llama-server exit {rc}, expected SIGABRT")
+        m = RE_TIMEOUT.findall(host.proc.text())
+        check(len(m) == 1, f"{name}: expected one rpc_file_load_timeout line, got {m}")
+        ep, cmd, timeout_s = m[0]
+        check(ep == f"127.0.0.1:{xs.port}" and cmd == name, f"rpc_file_load_timeout names {ep} {cmd}")
+        want = 2 + (head + 4 * MiB) // (8 * MiB) if stall_cmd == CMD_FILE_IDENTITY else None
+        check(want is None or int(timeout_s) == want, f"{name}: timeout_s={timeout_s}, expected {want}")
+        # the host counts from its send, slightly before the proxy saw the request
+        check(int(timeout_s) - 0.5 <= elapsed < int(timeout_s) + 30, f"{name}: aborted {elapsed:.1f} s after the stall, timeout_s={timeout_s}")
+
+
+@case("file-load-digest")
+def c_digest(h: Harness) -> None:
+    """GGML_RPC_FILE_LOAD_DIGEST=1: the same share gives the same digest on a second load and on another worker
+    (the first two workers swap shares on the third load); different shares give different digests."""
+    ref = reference(h)
+    d = model_dir_with_copy(h, "models")
+    workers = [h.worker(d, env={"GGML_RPC_FILE_LOAD_DIGEST": "1"}, name=f"worker{i}") for i in range(3)]
+    a, b, c = workers
+    digests = []
+    for i, order in enumerate(([a, b, c], [a, b, c], [b, a, c])):
+        host = load_and_compare(h, [w.port for w in order], ref, {"LLAMA_RPC_FILE_LOAD": "required"}, name=f"host{i}")
+        host.stop()
+        got = {}
+        for w in workers:
+            lines = w.done_lines()
+            check(len(lines) == i + 1 and lines[-1][4] is not None, f"load {i}: no digest from worker on {w.port}: {lines}")
+            got[w.port] = lines[-1][4]
+        digests.append(got)
+    d0, d1, d2 = digests
+    print("digests:", digests)
+    check(d0 == d1, f"digests differ between two identical loads: {d0} vs {d1}")
+    check(d2[b.port] == d0[a.port] and d2[a.port] == d0[b.port] and d2[c.port] == d0[c.port],
+          f"a worker holding another worker's share reports another digest: {d0} vs {d2}")
+    check(len(set(d0.values())) == 3, f"different shares gave equal digests: {d0}")
+
+
+@case("known-gap-unreachable-worker-loads-locally")
+def c_known_gap(h: Harness) -> None:
+    """KNOWN GAP, recorded and not endorsed: with LLAMA_RPC_FILE_LOAD=required, an unreachable worker endpoint does
+    not fail the load. llama-server logs 'Failed to connect', drops the endpoint (upstream 6122b566b) and places
+    the model on what is left: on the host alone when no worker answers, on the other workers otherwise. If this
+    case fails, the behaviour changed: decide whether that is wanted, then update this case and the Tests section
+    of CHANGELOG_FOR_POTLUCK.md."""
+    ref = reference(h)
+    dead = h.port()
+    host = load_and_compare(h, [dead], ref, {"LLAMA_RPC_FILE_LOAD": "required"}, name="host-alone")
+    log = host.proc.text()
+    host.stop()
+    check(f"Failed to connect to 127.0.0.1:{dead}" in log, "no 'Failed to connect' line")
+    check(not RE_REQUIRED.search(log), "rpc_file_load_required was logged")
+    check(re.search(r"CPU(_Mapped)? model buffer size", log) is not None and "RPC0" not in log, "the model was not loaded on the host alone")
+
+    w = h.worker(model_dir_with_copy(h, "models"))
+    host = load_and_compare(h, [w.port, dead], ref, {"LLAMA_RPC_FILE_LOAD": "required"}, name="host-one-worker")
+    log = host.proc.text()
+    check(f"Failed to connect to 127.0.0.1:{dead}" in log, "no 'Failed to connect' line")
+    check(not RE_REQUIRED.search(log), "rpc_file_load_required was logged")
+    done = w.done_lines()
+    check(len(done) == 1 and done[0][2] == done[0][3] > 0, f"the reachable worker did not load the whole offloaded model: {done}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--server", required=True)
+    ap.add_argument("--rpc-server", required=True)
+    ap.add_argument("--seek-stall", required=True)
+    ap.add_argument("--work", required=True)
+    ap.add_argument("case", choices=sorted(CASES))
+    args = ap.parse_args()
+    h = Harness(args, args.case)
+    t0 = time.time()
+    try:
+        CASES[args.case](h)
+    except Exception as e:
+        h.cleanup()
+        h.dump_logs()
+        print(f"FAIL {args.case}: {e}")
+        return 1
+    h.cleanup()
+    print(f"ok {args.case} ({time.time() - t0:.1f} s)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
