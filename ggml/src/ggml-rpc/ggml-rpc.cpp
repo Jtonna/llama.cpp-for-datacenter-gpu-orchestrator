@@ -2460,10 +2460,14 @@ bool rpc_server::alloc_buffer(const rpc_msg_alloc_buffer_req & request, rpc_msg_
         return false;
     }
     ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backends[dev_id]);
-    // test hook: GGML_RPC_TEST_ALLOC_FAIL_AFTER=<n> refuses every allocation after the first n
+#ifdef GGML_RPC_TEST_HOOKS
+    // test hook (cmake -DGGML_RPC_TEST_HOOKS=ON only): GGML_RPC_TEST_ALLOC_FAIL_AFTER=<n> refuses every allocation after the first n
     static const char * test_fail_after = getenv("GGML_RPC_TEST_ALLOC_FAIL_AFTER");
     static std::atomic<int> test_n_alloc{0};
     const bool test_fail = test_fail_after != nullptr && ++test_n_alloc > atoi(test_fail_after);
+#else
+    const bool test_fail = false;
+#endif
     ggml_backend_buffer_t buffer = test_fail ? nullptr : ggml_backend_buft_alloc_buffer(buft, request.size);
     response.remote_ptr = 0;
     response.remote_size = 0;
@@ -3179,8 +3183,13 @@ bool rpc_server::copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_co
 
     LOG_DBG2("[%s] src: %s -> dst: %s\n", __func__, rpc_log_format_tensor(src).c_str(), rpc_log_format_tensor(dst).c_str());
 
-    // test hook: GGML_RPC_TEST_COPY_TENSOR_FAIL=1 answers "not copied", the client then copies through the host
+#ifdef GGML_RPC_TEST_HOOKS
+    // test hook (cmake -DGGML_RPC_TEST_HOOKS=ON only): GGML_RPC_TEST_COPY_TENSOR_FAIL=1 answers "not copied",
+    // the client then copies through the host
     static const bool test_fail = getenv("GGML_RPC_TEST_COPY_TENSOR_FAIL") != nullptr;
+#else
+    const bool test_fail = false;
+#endif
     response.result = test_fail ? false : ggml_backend_buffer_copy_tensor(src, dst);
     return true;
 }
