@@ -7752,13 +7752,12 @@ struct test_mul_mat_scale_silu : public test_case {
         ggml_tensor * lo = ggml_silu(ctx, ggml_view_2d(ctx, scaled, n_lo, n, scaled->nb[1], 0));
 
         // the stored scale output has more readers: the rows after the view, and all rows
-        ggml_tensor * out = ggml_scale(ctx, scaled, 0.5f);
+        ggml_tensor * out = lo;
         if (n_lo < m) {
             ggml_tensor * rest = ggml_sigmoid(ctx, ggml_view_2d(ctx, scaled, m - n_lo, n, scaled->nb[1], ggml_row_size(scaled->type, n_lo)));
-            out = ggml_add(ctx, out, ggml_concat(ctx, lo, rest, 0));
-        } else {
-            out = ggml_add(ctx, out, lo);
+            out = ggml_concat(ctx, lo, rest, 0);
         }
+        out = ggml_add(ctx, out, ggml_scale(ctx, scaled, 0.5f));
         ggml_set_name(out, "out");
 
         return out;
