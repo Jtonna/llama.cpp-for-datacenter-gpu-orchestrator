@@ -624,6 +624,8 @@ static constexpr std::initializer_list<ggml_op> hc_post_sigmoid_gate_pattern { G
 // mat-vec -> scale -> silu of the leading rows (qwen4exp/dsv4 hyper-connection mixer: lo = silu(scale(W x)[0:n_lo]))
 static constexpr std::initializer_list<ggml_op> mul_mat_scale_view_silu_pattern { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
 // mat-vec, scalar gate mat-vec, sigmoid(gate), mat-vec * sigmoid, residual + that (the gated shared expert of qwen3next/qwen4exp)
+// gated delta net, view of its state tail, view of the recurrent cache, copy of the one into the other
+static constexpr std::initializer_list<ggml_op> gdn_state_cpy_pattern { GGML_OP_GATED_DELTA_NET, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY };
 static constexpr std::initializer_list<ggml_op> mul_mat_gate_add_pattern { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
 
 static constexpr std::initializer_list<std::array<int, 3>> hc_post_sigmoid_gate_edges {
@@ -1118,6 +1120,7 @@ struct vk_device_struct {
     bool disable_fusion_moe_sum;      // GGML_VK_DISABLE_FUSION_MOE_SUM: expert mat-vec + router weights + sum over the experts
     bool disable_fusion_mat_vec_gate_add; // GGML_VK_DISABLE_FUSION_MAT_VEC_GATE_ADD: mat-vec * sigmoid(scalar gate mat-vec) + residual
     bool disable_fusion_rms_norm_scale;   // GGML_VK_DISABLE_FUSION_RMS_NORM_SCALE: rms_norm + scale (the l2 norm of the delta-net q and k)
+    bool disable_fusion_gdn_state_cpy;    // GGML_VK_DISABLE_FUSION_GDN_STATE_CPY: gated delta net + copy of its state into the cache
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
     std::map<std::string, uint64_t> fusion_counts;
@@ -1441,6 +1444,8 @@ struct ggml_backend_vk_context {
     bool fused_hc_post_gate {};
     // MAT_VEC_FUSION_FLAGS_POST_SCALE/_GLU_GATE/_GLU_UP/_SILU_OUT of the mat-vec chain being fused, 0 if none
     uint32_t fused_mat_vec_post_flags {};
+    // GATED_DELTA_NET + VIEW + VIEW + CPY: the delta net stores its new state in the copy's destination
+    bool fused_gdn_state_cpy {};
     // RMS_NORM + SCALE: the scale factor folded into the norm, 0 if not fused
     float fused_rms_norm_post_scale {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};

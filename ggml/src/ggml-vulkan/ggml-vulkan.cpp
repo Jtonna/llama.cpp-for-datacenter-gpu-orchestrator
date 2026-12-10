@@ -4519,7 +4519,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 for (uint32_t rep = 0; rep < 2; rep++) {
                     const std::string name = std::string(gdn_names[si][kda]) + (rep ? "_rep" : "");
                     ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda][rep],
-                        name.c_str(), gdn_len, gdn_data, "main", 11, sizeof(vk_op_gated_delta_net_push_constants),
+                        name.c_str(), gdn_len, gdn_data, "main", 12, sizeof(vk_op_gated_delta_net_push_constants),
                         wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows), rep}, 1, true, use_subgroup_ops, gdn_subgroup_size);
                 }
             }
@@ -5986,6 +5986,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->disable_fusion_moe_sum = getenv("GGML_VK_DISABLE_FUSION_MOE_SUM") != nullptr;
         device->disable_fusion_mat_vec_gate_add = getenv("GGML_VK_DISABLE_FUSION_MAT_VEC_GATE_ADD") != nullptr;
         device->disable_fusion_rms_norm_scale = getenv("GGML_VK_DISABLE_FUSION_RMS_NORM_SCALE") != nullptr;
+        device->disable_fusion_gdn_state_cpy = getenv("GGML_VK_DISABLE_FUSION_GDN_STATE_CPY") != nullptr;
         device->disable_stream_k = getenv("GGML_VK_DISABLE_STREAM_K") != nullptr;
         device->force_stream_k = getenv("GGML_VK_FORCE_STREAM_K") != nullptr;
 
@@ -12350,7 +12351,8 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
         pc, {n_tiles_kv, n_tiles_t, n_streams});
 }
 
-void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+// state_cpy: the CPY node of a fused GATED_DELTA_NET + VIEW + VIEW + CPY, or nullptr
+void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, const ggml_tensor * state_cpy = nullptr) {
     const ggml_tensor * src_q     = dst->src[0];
     const ggml_tensor * src_k     = dst->src[1];
     const ggml_tensor * src_v     = dst->src[2];
@@ -12379,6 +12381,9 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const uint32_t cm_min_tokens = rdna3 ? 4096u : 64u;
     const bool use_cm = (cm || cm_v32 || cm_v128) &&
         src_g->ne[0] == 1 && S_v == 128 && dst->src[0]->ne[0] == 128 && K == 1 && n_tokens >= cm_min_tokens && !keep;
+
+    // the fused state copy is in the plain shader only (see ggml_vk_can_fuse_gdn_state_cpy)
+    GGML_ASSERT(state_cpy == nullptr || (!use_cm && !replay && K == 1));
 
     const bool use_cm2 = use_cm && ctx->device->coopmat2;
     const bool have_v64 = cm != nullptr;
@@ -12474,6 +12479,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         src_pgb ? (uint32_t)(src_pgb->nb[1] / sizeof(float)) : 0u,
         src_pgb ? (uint32_t)(src_pgb->nb[2] / sizeof(float)) : 0u,
         src_pgb ? (uint32_t)(src_pgb->nb[3] / sizeof(float)) : 0u,
+        state_cpy ? 1u : 0u,
     };
 
     const std::array<uint32_t, 3> groups = use_cm ?
@@ -12494,7 +12500,8 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     } else {
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
             {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf,
-             src_buf[6], src_buf[7], src_buf[8], src_buf[9]},
+             src_buf[6], src_buf[7], src_buf[8], src_buf[9],
+             state_cpy ? ggml_vk_tensor_subbuffer(ctx, state_cpy) : dst_buf},
             pc, groups);
     }
     if (use_v128) {
@@ -15012,7 +15019,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
 
     case GGML_OP_GATED_DELTA_NET:
-        ggml_vk_gated_delta_net(ctx, compute_ctx, node);
+        ggml_vk_gated_delta_net(ctx, compute_ctx, node, ctx->fused_gdn_state_cpy ? cgraph->nodes[node_idx + 3] : nullptr);
 
         break;
 
@@ -16198,6 +16205,76 @@ static uint32_t ggml_vk_can_fuse_mat_vec_glu(const ggml_backend_vk_context * ctx
     return is_gate ? MAT_VEC_FUSION_FLAGS_GLU_GATE : MAT_VEC_FUSION_FLAGS_GLU_UP;
 }
 
+// GATED_DELTA_NET, VIEW of its state tail, VIEW of the recurrent cache, CPY: the delta net stores the new state
+// in the cache itself, for a few tokens (the plain shader), one state slot and no replay.
+static bool ggml_vk_can_fuse_gdn_state_cpy(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (ctx->device->disable_fusion_gdn_state_cpy) {
+        return false;
+    }
+    // not ggml_can_fuse_subgraph: the cache view has a source outside the chain that is not a weight
+    if (node_idx + 3 >= cgraph->n_nodes) {
+        return false;
+    }
+    for (int i = 0; i < 4; ++i) {
+        const ggml_tensor * t = cgraph->nodes[node_idx + i];
+        if (t->op != gdn_state_cpy_pattern.begin()[i] || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return false;
+        }
+    }
+    // the two views feed the copy only
+    if (ggml_node_get_use_count(cgraph, node_idx + 1) != 1 || ggml_node_get_use_count(cgraph, node_idx + 2) != 1) {
+        return false;
+    }
+
+    const ggml_tensor * gdn   = cgraph->nodes[node_idx];
+    const ggml_tensor * tail  = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * cache = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * cpy   = cgraph->nodes[node_idx + 3];
+
+    const ggml_tensor * src_v = gdn->src[2];
+    const int64_t S_v      = src_v->ne[0];
+    const int64_t H        = src_v->ne[1];
+    const int64_t n_tokens = src_v->ne[2];
+    const int64_t n_seqs   = src_v->ne[3];
+
+    // the coopmat kernels start at 64 tokens; they and the replay keep the state in the output
+    if (gdn->type != GGML_TYPE_F32 || ggml_get_op_params_i32(gdn, 0) != 1 || gdn->src[6] != nullptr || n_tokens >= 64) {
+        return false;
+    }
+    if (cpy->src[0] != tail || cpy->src[1] != cache || tail->src[0] != gdn || tail->view_src != gdn) {
+        return false;
+    }
+
+    // the tail is the whole state part of the output, the copy keeps its layout
+    const size_t attn_bytes  = (size_t)(S_v * H * n_tokens * n_seqs) * sizeof(float);
+    const size_t state_bytes = (size_t)(S_v * S_v * H * n_seqs) * sizeof(float);
+    if (tail->type != GGML_TYPE_F32 || cpy->type != GGML_TYPE_F32 || !ggml_is_contiguous(tail) || !ggml_is_contiguous(cpy) ||
+        tail->view_offs != attn_bytes || ggml_nbytes(tail) != state_bytes || ggml_nbytes(cpy) != state_bytes) {
+        return false;
+    }
+    if (get_misalign_bytes(ctx, cpy) != 0) {
+        return false;
+    }
+
+    // nothing else may read the state part of the output, which is no longer stored
+    for (int i = node_idx + 4; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * t = cgraph->nodes[i];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (t->src[s] != gdn) {
+                continue;
+            }
+            // only views inside the attention part
+            if (t->view_src != gdn || t->view_offs + ggml_nbytes(t) > attn_bytes) {
+                return false;
+            }
+        }
+    }
+    if (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) {
+        return false;
+    }
+    return true;
+}
+
 // RMS_NORM -> SCALE (no bias): the factor is folded into the norm. Returns the factor, or 0.
 static float ggml_vk_can_fuse_rms_norm_scale(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     if (ctx->device->disable_fusion_rms_norm_scale || ctx->do_add_rms_partials) {
@@ -17042,6 +17119,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_hc_post_gate = false;
         ctx->fused_mat_vec_post_flags = 0;
         ctx->fused_rms_norm_post_scale = 0.0f;
+        ctx->fused_gdn_state_cpy = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         const char *fusion_string {};
         if (!ctx->device->disable_fusion) {
@@ -17167,6 +17245,15 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 // they are overwritten, and one workgroup per row. So close enough.
                 op_srcs_fused_elementwise[0] = true;
                 op_srcs_fused_elementwise[1] = true;
+            } else if (ggml_vk_can_fuse_gdn_state_cpy(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 3;
+                ctx->fused_gdn_state_cpy = true;
+                // the attention output is stored in the delta net's own tensor
+                ctx->fused_ops_write_mask |= 1 << 0;
+                fusion_string = "GATED_DELTA_NET_STATE_CPY";
+                // the state may be updated in place: each invocation reads its state elements, then stores the same ones
+                op_srcs_fused_elementwise[0] = true;
+                std::fill_n(op_srcs_fused_elementwise + 1, 3, false);
             } else if (const float rms_scale = ggml_vk_can_fuse_rms_norm_scale(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = 1;
                 ctx->fused_rms_norm_post_scale = rms_scale;
@@ -17330,6 +17417,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_hc_post_gate = false;
                 ctx->fused_mat_vec_post_flags = 0;
                 ctx->fused_rms_norm_post_scale = 0.0f;
+                ctx->fused_gdn_state_cpy = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }
