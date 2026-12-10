@@ -30,6 +30,11 @@ else()
     set(GGML_RPC_RDMA OFF CACHE BOOL "RDMA not available on this platform" FORCE)
 endif()
 
+option(GGML_RPC_TEST_HOOKS "ggml: rpc-server failure hooks for tests (GGML_RPC_TEST_* env), never in release builds" OFF)
+if (GGML_RPC_TEST_HOOKS)
+    target_compile_definitions(ggml-rpc PRIVATE GGML_RPC_TEST_HOOKS)
+endif()
+
 if (GGML_RPC_RDMA)
     if (NOT RDMA_LIB)
         find_library(RDMA_LIB ${RDMA_LIB_NAME} REQUIRED)

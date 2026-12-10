@@ -957,6 +957,21 @@ extern "C" {
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
 
+    // Like llama_state_seq_get_data_ext with LLAMA_STATE_SEQ_FLAGS_ON_DEVICE (which it implies), but the device copy
+    // goes to the storage named by `key` (>= 0) instead of the one of the seq_id, so that several on-device states
+    // of one sequence can be kept. Getting a state with a key replaces the state held under that key.
+    // The returned bytes are restored with llama_state_seq_set_data_ext and LLAMA_STATE_SEQ_FLAGS_ON_DEVICE.
+    LLAMA_API size_t llama_state_seq_get_data_dev(
+            struct llama_context * ctx,
+                         uint8_t * dst,
+                          size_t   size,
+                    llama_seq_id   seq_id,
+           llama_state_seq_flags   flags,
+                         int32_t   key);
+
+    // Free the device buffers of the on-device state stored under `key`.
+    LLAMA_API void llama_state_seq_free_dev(struct llama_context * ctx, int32_t key);
+
     //
     // Decoding
     //

@@ -2723,8 +2723,27 @@ private:
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
+    // storage keys of device-held checkpoints (llama_state_seq_get_data_dev); a key keeps its device buffers
+    // while it waits in the pool, so the next checkpoint that takes it copies into them without allocating
+    struct ckpt_dev_pool {
+        std::vector<int32_t> free_keys;
+        int32_t next_key = 1 << 24; // above any seq_id
+    };
+    std::shared_ptr<ckpt_dev_pool> ckpt_dev_keys = std::make_shared<ckpt_dev_pool>();
+
+    struct ckpt_dev_lease {
+        std::weak_ptr<ckpt_dev_pool> pool;
+        int32_t key;
+        ~ckpt_dev_lease() {
+            if (auto p = pool.lock()) {
+                p->free_keys.push_back(key);
+            }
+        }
+    };
+
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
+        const int64_t t_start_us = ggml_time_us();
 
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
         // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
@@ -2735,6 +2754,12 @@ private:
             for (auto it = slot.prompt.checkpoints.end(); it != slot.prompt.checkpoints.begin(); ) {
                 --it;
                 const auto & cur = **it;
+
+                // device-held checkpoints are few (--ctx-checkpoints-device) and go away first, so they neither
+                // are thinned here nor make a host-held checkpoint redundant
+                if (cur.dev_key >= 0) {
+                    continue;
+                }
 
                 const bool keep =
                     cur.id_task == id_task ||
@@ -2787,7 +2812,54 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        // The state stays on the devices while a host-held checkpoint (or the start of the prompt) is less than
+        // min-step tokens back: a restore that reaches past the device-held ones then re-reads at most that much.
+        bool on_device = false;
+        if (params_base.n_ctx_checkpoints_device > 0) {
+            int64_t n_tokens_host = 0;
+            for (const auto & other : slot.prompt.checkpoints) {
+                if (other->dev_key < 0 && other->n_tokens <= cur.n_tokens) {
+                    n_tokens_host = std::max(n_tokens_host, other->n_tokens);
+                }
+            }
+            on_device = params_base.checkpoint_min_step == 0 || cur.n_tokens - n_tokens_host < params_base.checkpoint_min_step;
+        }
+
+        if (on_device) {
+            // the oldest device-held checkpoints of the slot make room
+            int n_dev = 0;
+            for (const auto & other : slot.prompt.checkpoints) {
+                n_dev += other->dev_key >= 0;
+            }
+            for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end() && n_dev >= params_base.n_ctx_checkpoints_device; ) {
+                if ((*it)->dev_key >= 0) {
+                    SLT_TRC(slot, "erasing the oldest device-held context checkpoint (n_tokens = %" PRId64 ")\n", (*it)->n_tokens);
+                    it = slot.prompt.checkpoints.erase(it);
+                    n_dev--;
+                } else {
+                    ++it;
+                }
+            }
+
+            auto lease = std::make_shared<ckpt_dev_lease>();
+            lease->pool = ckpt_dev_keys;
+            if (!ckpt_dev_keys->free_keys.empty()) {
+                lease->key = ckpt_dev_keys->free_keys.back();
+                ckpt_dev_keys->free_keys.pop_back();
+            } else {
+                lease->key = ckpt_dev_keys->next_key++;
+            }
+
+            if (cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, lease->key)) {
+                cur.dev_lease = lease;
+            } else {
+                SLT_WRN(slot, "%s", "the context checkpoint could not be kept on the devices, copying it to the host\n");
+                on_device = false;
+            }
+        }
+        if (!on_device) {
+            cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
@@ -2795,9 +2867,10 @@ private:
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
         SLT_TRC(slot,
-                "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)%s, took %.1f ms\n",
                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
-                cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+                cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024,
+                cur.dev_key >= 0 ? " on the devices" : "", (ggml_time_us() - t_start_us) / 1000.0);
     }
 
     // checkpoints are appended to the slot save file, after the llama state payload
@@ -2851,12 +2924,19 @@ private:
         }
         const uint32_t magic   = SLOT_CKPT_MAGIC;
         const uint32_t version = SLOT_CKPT_VERSION;
-        const uint32_t count   = (uint32_t) slot.prompt.checkpoints.size();
+        // a device-held checkpoint has no bytes to write: it is left out of the file
+        uint32_t count = 0;
+        for (const auto & ckpt : slot.prompt.checkpoints) {
+            count += ckpt->dev_key < 0;
+        }
         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
         ckpt_write(ofs, &version, sizeof(version), n_written);
         ckpt_write(ofs, &count,   sizeof(count),   n_written);
         for (const auto & ckpt : slot.prompt.checkpoints) {
             const auto & cur = *ckpt;
+            if (cur.dev_key >= 0) {
+                continue;
+            }
             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
@@ -4582,6 +4662,19 @@ private:
                             slot.prompt.checkpoints.empty() ||
                             is_last_user_message || near_prompt_end ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+
+                    // A short append makes two checkpoints a few tokens apart: one where the new tokens start
+                    // (the last user message, or near the end of the prompt) and one before the final batch.
+                    // With --checkpoint-near-min-step the first is skipped while the previous checkpoint is close;
+                    // a later divergence inside the append then re-reads from that previous checkpoint.
+                    if (do_checkpoint && params_base.checkpoint_near_min_step > 0 &&
+                            slot.state != SLOT_STATE_DONE_PROMPT && !slot.prompt.checkpoints.empty() &&
+                            n_tokens_start >= slot.prompt.checkpoints.back()->n_tokens &&
+                            n_tokens_start <= slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_near_min_step) {
+                        SLT_TRC(slot, "skipping context checkpoint at n_tokens = %d, %d tokens after the previous one\n",
+                                (int) n_tokens_start, (int) (n_tokens_start - slot.prompt.checkpoints.back()->n_tokens));
+                        do_checkpoint = false;
+                    }
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
