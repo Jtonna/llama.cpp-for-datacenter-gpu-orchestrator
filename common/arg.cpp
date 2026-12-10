@@ -1426,7 +1426,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     auto add_opt = [&](common_arg arg) {
         // download only exposes the handful of args explicitly tagged for it
         const bool inherit_common = ex != LLAMA_EXAMPLE_DOWNLOAD;
-        if ((arg.in_example(ex) || (inherit_common && arg.in_example(LLAMA_EXAMPLE_COMMON))) && !arg.is_exclude(ex)) {
+        // fit-params measures the draft / MTP context as the server builds it, so it takes the speculative args too
+        const bool spec_for_fit = ex == LLAMA_EXAMPLE_FIT_PARAMS && arg.is_spec;
+        if ((arg.in_example(ex) || spec_for_fit || (inherit_common && arg.in_example(LLAMA_EXAMPLE_COMMON))) && !arg.is_exclude(ex)) {
             ctx_arg.options.push_back(std::move(arg));
         }
     };

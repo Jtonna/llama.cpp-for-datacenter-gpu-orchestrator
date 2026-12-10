@@ -5,9 +5,11 @@
 #include "json.h"
 #include "llama-cpp.h"
 #include "log.h"
+#include "speculative.h"
 
 #include "../src/llama-ext.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <stdexcept>
@@ -218,6 +220,34 @@ std::vector<common_memory_breakdown_row> common_fit_measure(
     }
 
     return common_memory_breakdown_rows(ctx.get());
+}
+
+bool common_fit_extra_from_params(
+        const common_params & params,
+              common_params & params_dft,
+         llama_model_params & mparams_dft,
+       llama_context_params & cparams_dft,
+     common_fit_extra_model & extra) {
+    const bool has_draft = params.speculative.has_dft();
+    const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+
+    params_dft  = common_base_params_to_speculative(params);
+    mparams_dft = common_model_params_to_llama(params_dft);
+    cparams_dft = common_context_params_to_llama(params_dft);
+    if (spec_mtp) {
+        cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    }
+    cparams_dft.n_rs_seq = 0;
+
+    extra = {
+        /*.paths_model  =*/ params_dft.model.get_paths(),
+        /*.mparams      =*/ &mparams_dft,
+        /*.cparams      =*/ &cparams_dft,
+        /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
+    };
+
+    return has_draft || spec_mtp;
 }
 
 common_memory_reports common_measure_memory(common_params & params) {
@@ -1241,7 +1271,8 @@ void common_fit_print(
         const std::vector<std::string> & paths_model,
         llama_model_params * mparams,
         llama_context_params * cparams,
-        bool json) {
+        bool json,
+        const common_fit_extra_model * extra) {
     std::vector<ggml_backend_dev_t> devs;
     uint32_t hp_ngl = 0; // hparams.n_gpu_layers
     uint32_t hp_nsk = 0; // number of skipped NextN layers, counted by the model loader but not by hp_ngl
@@ -1253,11 +1284,64 @@ void common_fit_print(
     GGML_ASSERT(dmd.size() == devs.size() + 1);
 
     if (json) {
+        // the draft or MTP context, laid out on the devices of the main model (as --fit adds it)
+        std::vector<llama_memory_breakdown_data> mb_draft;
+        if (extra != nullptr) {
+            std::vector<ggml_backend_dev_t> devs_extra;
+            uint32_t ngl_extra = 0;
+            uint32_t nsk_extra = 0;
+            uint32_t nct_extra = 0;
+            uint32_t nex_extra = 0;
+
+            extra->cparams->n_ctx = ctx_info.n_ctx;
+            auto measured = common_get_device_memory_data_impl(
+                extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, GGML_LOG_LEVEL_ERROR);
+
+            mb_draft.resize(devs.size() + 1);
+            mb_draft.back() = measured.back().mb;
+            for (size_t je = 0; je < devs_extra.size(); je++) {
+                for (size_t id = 0; id < devs.size(); id++) {
+                    if (devs_extra[je] == devs[id]) {
+                        mb_draft[id].model      += measured[je].mb.model;
+                        mb_draft[id].model_lazy += measured[je].mb.model_lazy;
+                        mb_draft[id].context    += measured[je].mb.context;
+                        mb_draft[id].compute    += measured[je].mb.compute;
+                        mb_draft[id].output     += measured[je].mb.output;
+                        break;
+                    }
+                }
+            }
+            if (extra->shares_model) {
+                // an MTP context: its weights are counted in the main model
+                for (llama_memory_breakdown_data & mb : mb_draft) {
+                    mb.model      = 0;
+                    mb.model_lazy = 0;
+                }
+            }
+        }
+
+        // the draft object of row i and its resident bytes, which are added to the row's self
+        auto j_draft = [&](size_t i, common_json & row, size_t & self) {
+            if (mb_draft.empty()) {
+                return;
+            }
+            const llama_memory_breakdown_data & mb = mb_draft[i];
+            const size_t resident = mb.model - mb.model_lazy + mb.context + mb.compute + mb.output;
+            row["draft"] = {
+                {"model",   common_fit_mib_ceil(mb.model)},
+                {"context", common_fit_mib_ceil(mb.context)},
+                {"compute", common_fit_mib_ceil(mb.compute)},
+                {"output",  common_fit_mib_ceil(mb.output)},
+                {"self",    common_fit_mib_ceil(resident)},
+            };
+            self += resident;
+        };
+
         common_json j_devs = common_json::array();
         for (size_t id = 0; id < devs.size(); id++) {
             const llama_memory_breakdown_data & mb = dmd[id].mb;
             ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(devs[id]);
-            j_devs.push_back({
+            common_json row = {
                 {"index",       id},
                 {"name",        ggml_backend_dev_name(devs[id])},
                 {"description", ggml_backend_dev_description(devs[id])},
@@ -1267,13 +1351,16 @@ void common_fit_print(
                 {"context",     common_fit_mib_ceil(mb.context)},
                 {"compute",     common_fit_mib_ceil(mb.compute)},
                 {"output",      common_fit_mib_ceil(mb.output)},
-                {"self",        common_fit_mib_ceil(mb.model + mb.context + mb.compute + mb.output)},
-            });
+            };
+            size_t self = mb.model + mb.context + mb.compute + mb.output;
+            j_draft(id, row, self);
+            row["self"] = common_fit_mib_ceil(self);
+            j_devs.push_back(std::move(row));
         }
 
         const llama_memory_breakdown_data & mbh = dmd.back().mb;
         const size_t resident = mbh.model - mbh.model_lazy;
-        const common_json j_host = {
+        common_json j_host = {
             {"name",              "Host"},
             {"model",             common_fit_mib_ceil(mbh.model)},
             {"model_resident",    common_fit_mib_ceil(resident)},
@@ -1281,8 +1368,10 @@ void common_fit_print(
             {"context",           common_fit_mib_ceil(mbh.context)},
             {"compute",           common_fit_mib_ceil(mbh.compute)},
             {"output",            common_fit_mib_ceil(mbh.output)},
-            {"self",              common_fit_mib_ceil(resident + mbh.context + mbh.compute + mbh.output)},
         };
+        size_t self_host = resident + mbh.context + mbh.compute + mbh.output;
+        j_draft(devs.size(), j_host, self_host);
+        j_host["self"] = common_fit_mib_ceil(self_host);
 
         const common_json out = {
             {"schema",      "potluck-fit/1"},

@@ -39,11 +39,13 @@ common_params_fit_status common_fit_params(
                      ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
 
 // print estimated memory to stdout, as text lines or as one JSON object (--fit-print json)
+//   - extra: a draft or MTP context to measure with the main model (JSON only), nullptr if there is none
 void common_fit_print(
      const std::vector<std::string> & paths_model,
                  llama_model_params * mparams,
                llama_context_params * cparams,
-                               bool   json = false);
+                               bool   json = false,
+       const common_fit_extra_model * extra = nullptr);
 
 void common_memory_breakdown_print(const llama_context * ctx);
 
@@ -84,6 +86,15 @@ std::vector<common_memory_breakdown_row> common_fit_measure(
                      ggml_log_level   log_level);
 
 struct common_params;
+
+// the draft or MTP context that --fit measures together with the main model, built as the server builds it
+//   - returns false when params use no draft model and no MTP; the outputs must outlive extra
+bool common_fit_extra_from_params(
+        const common_params & params,
+              common_params & params_dft,
+         llama_model_params & mparams_dft,
+       llama_context_params & cparams_dft,
+     common_fit_extra_model & extra);
 
 // measure min and max without allocating, params may be modified as with --fit; throws on failure
 common_memory_reports common_measure_memory(common_params & params);

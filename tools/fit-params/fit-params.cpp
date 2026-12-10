@@ -74,8 +74,15 @@ int llama_fit_params(int argc, char ** argv) {
         }
         common_log_flush(common_log_main());
 
+        common_params          params_dft;
+        llama_model_params     mparams_dft;
+        llama_context_params   cparams_dft;
+        common_fit_extra_model extra;
+        const bool has_extra = params.fit_params_print_json &&
+            common_fit_extra_from_params(params, params_dft, mparams_dft, cparams_dft, extra);
+
         try {
-            common_fit_print(params.model.get_paths(), &mparams, &cparams, params.fit_params_print_json);
+            common_fit_print(params.model.get_paths(), &mparams, &cparams, params.fit_params_print_json, has_extra ? &extra : nullptr);
         } catch (const std::exception & e) {
             LOG_ERR("%s: %s\n", __func__, e.what());
             return 1;
