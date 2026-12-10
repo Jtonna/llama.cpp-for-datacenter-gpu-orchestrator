@@ -130,6 +130,11 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
+    // A device-held checkpoint stays with its slot: the cache limit counts host bytes only, so a cached prompt
+    // must not keep device memory in use. A host-held checkpoint is at most --checkpoint-min-step behind it.
+    auto checkpoints = prompt.checkpoints;
+    checkpoints.remove_if([](const auto & ckpt) { return ckpt->dev_key >= 0; });
+
     common_state_data state_data_tgt;
     common_state_data state_data_dft;
 
@@ -152,7 +157,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     states.push_back({
         /*.prompt =*/ {
             /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
+            /*.checkpoints =*/ std::move(checkpoints),
             /*.lora        =*/ prompt.lora,
         },
         /*.data   =*/ {
