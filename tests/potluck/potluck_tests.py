@@ -49,7 +49,8 @@ RPC_CONN_CAPS_SIZE = 24
 # the requests in TENSOR_DATA_CMDS start with an rpc_tensor
 RPC_TENSOR_NAME_OFFSET = 228
 RPC_TENSOR_NAME_SIZE = 64
-DELTA_REQ_TAIL = 24
+# rpc_tensor ends with use_count (i32) after the name; then offset u64, size u64, n_runs u32, mode u32
+DELTA_REQ_TAIL = 28
 FLAG_SET_TENSOR_FILE = 1 << 6
 FLAG_FILE_LOAD_TOTALS = 1 << 5
 FLAG_FORK_V1 = 1 << 7
@@ -289,6 +290,7 @@ class Proxy:
         self.tensor_bytes = 0
         # SET_TENSOR_DELTA requests by mode (0 patch, 1 base, 2 base after dropping all regions)
         self.delta_modes: collections.Counter[int] = collections.Counter()
+        self.delta_log: list[tuple[str, int, int, int]] = []  # first requests: (tensor, size, n_runs, mode)
         # model weights (tensor names ending in ".weight") whose data went over this connection; graph inputs that
         # the scheduler copies to a worker before a computation are not weights
         self.weight_uploads: list[str] = []
@@ -371,12 +373,15 @@ class Proxy:
                     u.sendall(head)
                     left -= len(head)
                     if cmd == CMD_SET_TENSOR_DELTA and left >= DELTA_REQ_TAIL:
-                        # | rpc_tensor | offset u64 | size u64 | n_runs u32 | mode u32 |
+                        # | rpc_tensor (use_count i32 last) | offset u64 | size u64 | n_runs u32 | mode u32 |
                         tail = recv_exact(c, DELTA_REQ_TAIL)
                         if tail is None:
                             raise OSError("client closed mid-request")
                         with self.lock:
-                            self.delta_modes[struct.unpack("<QQII", tail)[3]] += 1
+                            fields = struct.unpack("<4xQQII", tail)
+                            self.delta_modes[fields[3]] += 1
+                            if len(self.delta_log) < 12:
+                                self.delta_log.append((name, fields[1], fields[2], fields[3]))
                         u.sendall(tail)
                         left -= len(tail)
                 while left > 0:
@@ -904,7 +909,7 @@ def c_set_tensor_delta(h: Harness) -> None:
     host.stop()
     check(out == ref, f"tiny cap: output differs from the local reference\n  got: {out['tokens']}\n  ref: {ref['tokens']}")
     modes = [dict(x.delta_modes) for x in proxies]
-    check(all(m.get(2, 0) > 0 for m in modes), f"tiny cap: no BASE_DROP sent: modes per worker {modes}")
+    check(all(m.get(2, 0) > 0 for m in modes), f"tiny cap: no BASE_DROP sent: modes per worker {modes}, first requests {proxies[0].delta_log}")
     print("tiny cap, SET_TENSOR_DELTA by mode:", modes)
 
     proxies = [h.proxy(w) for w in workers]
