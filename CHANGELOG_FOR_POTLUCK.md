@@ -77,15 +77,15 @@ This file has two parts: the change log (what and why, oldest change first), the
 - **Compatibility:** the RPC protocol stays 11.0.0 and the number of operations stays 101, so workers of change 5 and of this build speak the same protocol. Potluck still requires host and workers of one load from the same build.
 - **Checked:** the test suite at `de949da2f`: 25 of 25 passed.
 
-## 7. Moved onto upstream of 2026-12-09; the carried pull requests are upstream now (2026-12-09, `1493b6c36`)
+## 7. Moved onto upstream of 2026-12-09; the carried pull requests are upstream now (2026-12-09, `1493b6c36`, `3e914fdc2`)
 
 - **What Potluck needed:** current upstream, and an end to carrying upstream pull requests by hand.
-- **What the fork changed:** current upstream (`5e01c729d`, 2026-12-09) merged into `potluck` with a merge commit (`1493b6c36`); nothing was rebased or force-pushed. Upstream has meanwhile merged both carried pull requests, [#32532](https://github.com/ggml-org/llama.cpp/pull/32532) as `cdaf1d9e8` and [#29791](https://github.com/ggml-org/llama.cpp/pull/29791) as `779b413a6`, and the two Qwen4 commits of change 6. Where the fork's copies differed, upstream's merged versions were taken:
+- **What the fork changed:** current upstream (`5e01c729d`, 2026-12-09) merged into `potluck` with a merge commit (`1493b6c36`); later the same day upstream `f7c9e791e` was merged in the same way (`3e914fdc2`), four more backend commits (SYCL, HIP, ET, OpenCL) that touch none of the fork's files and merged without conflicts. The upstream base is now `f7c9e791e`. Nothing was rebased or force-pushed. Upstream has meanwhile merged both carried pull requests, [#32532](https://github.com/ggml-org/llama.cpp/pull/32532) as `cdaf1d9e8` and [#29791](https://github.com/ggml-org/llama.cpp/pull/29791) as `779b413a6`, and the two Qwen4 commits of change 6. Where the fork's copies differed, upstream's merged versions were taken:
   - SUPPORTS_OP: upstream's final version keeps only the exact per-layout cache of answers (its key function is now `op_layout_key`); the carried copy's second, shape-independent cache (`supports_op_coarse_cache`, `supports_op_coarse_key`) is gone. The request and answer on the wire are unchanged.
   - Vulkan and `tests/test-chat.cpp`: upstream's files as they are; the fork has no Vulkan or test changes of its own left.
   - Upstream's CI workflows stay deleted, including one that upstream added since the last base (`ci-self-hosted-hrx.yml`); `release.yml` stays the fork's release workflow. Upstream deleted its `CLAUDE.md`; the fork follows.
   - The fork's own changes (1 to 4) are unchanged: the same lines in the same seven files. `RPC_CMD_SET_TENSOR_FILE` and `RPC_CMD_FILE_IDENTITY` stay numbered right after `RPC_CMD_SUPPORTS_OP`, as before.
-- **How Potluck uses it:** nothing to set. `.github/potluck/source.env` names the merge commit `1493b6c36` as the source, so the programs report the tested commit as their llama build.
+- **How Potluck uses it:** nothing to set. The first release on this base is `potluck-llama-v0.4.0`; it builds its tagged commit (`SOURCE_COMMIT` in `.github/potluck/source.env` is empty, because the regression tests and the second merge changed the source), so the programs report that commit as their llama build.
 - **Compatibility:** the RPC protocol stays 11.0.0, now upstream's own version, and the number of operations stays 101. The command numbers are those of changes 5 and 6, so their workers speak the same protocol as this build; Potluck still requires host and workers of one load from the same build. A stock upstream build of protocol 11.0.0 is no longer refused at connect (see Compatibility with stock peers).
 - **Checked:** at `1493b6c36`, built CPU-only with RPC on, on 2026-12-09: the main test suite (label `main`) 25 of 25 passed; of all 78 registered tests 75 passed, the three Python tests failed only because the build container had no `numpy`, `torch` and `jinja2`. A CPU smoke test of direct file load: one `rpc-server --model-dir` worker and `llama-server --rpc` with `LLAMA_RPC_FILE_LOAD=required` on the same machine, TinyLlama 1.1B Q4_K_M, all layers on the worker: the worker logged `[file_load] done` with all 200 tensors (630214656 bytes), the host `load_progress: fraction=1.00`, and a 16-token answer at temperature 0 matched the same model run on the CPU alone. The Vulkan build (`-DGGML_VULKAN=ON`) compiles; not run on a GPU.
 
@@ -138,10 +138,10 @@ No same-day comparison against the socket-upload path exists yet, so no speed-up
 
 ## Upstream base and commits
 
-The fork is merged with upstream commit [`5e01c729d7460409158a8b3c7e97c2056106d4de`](https://github.com/ggml-org/llama.cpp/commit/5e01c729d7460409158a8b3c7e97c2056106d4de) (2026-12-09), by the merge commit `1493b6c36` (change 7). The RPC protocol version of this build is 11.0.0, the same as upstream's at that commit. Everything the fork adds to upstream is the difference to that commit:
+The fork is merged with upstream commit [`f7c9e791ea1695e3c3ae5912e387d707d37284d3`](https://github.com/ggml-org/llama.cpp/commit/f7c9e791ea1695e3c3ae5912e387d707d37284d3) (2026-12-09), by the merge commits `1493b6c36` (upstream `5e01c729d`) and `3e914fdc2` (upstream `f7c9e791e`), both change 7. The RPC protocol version of this build is 11.0.0, the same as upstream's at that commit. Everything the fork adds to upstream is the difference to that commit:
 
 ```sh
-git diff 5e01c729d746..potluck --stat
+git diff f7c9e791ea16..potluck --stat
 ```
 
 Before change 7 the fork's commits sat on upstream commit [`9a278b02b83d476d7c9758c8c91e32392f896e66`](https://github.com/ggml-org/llama.cpp/commit/9a278b02b83d476d7c9758c8c91e32392f896e66) (2026-11-30), whose protocol version is 10; the carried pull request #32532 raised it to 11.0.0. The fork's commits on that base:
@@ -271,7 +271,7 @@ The former branches `ps5-parallel-upload-head` (`6cff7a968`), `ps5-loader-fixes`
 
 ## Builds and releases
 
-Release builds of `llama-server` and `rpc-server` are made by this repository's release workflow from `potluck-llama-v*` tags. `potluck-llama-v0.3.3` rebuilds the source of `potluck-llama-v0.3.0` (`81fc5e87f`, same llama build) with the CUDA programs also compiled for compute capability 7.5 (RTX 20 series); no code change. Change 6 is the source of `de949da2f` (Qwen4) with the same recipe; change 7 is the source of the merge commit `1493b6c36`, with the same recipe. The regression tests (see Tests) changed the source after it, so the next release builds its tagged commit. See [docs/potluck-builds.md](docs/potluck-builds.md) for what a release contains, how to cut one, how to verify a download and how Potluck consumes it.
+Release builds of `llama-server` and `rpc-server` are made by this repository's release workflow from `potluck-llama-v*` tags. `potluck-llama-v0.3.3` rebuilds the source of `potluck-llama-v0.3.0` (`81fc5e87f`, same llama build) with the CUDA programs also compiled for compute capability 7.5 (RTX 20 series); no code change. Change 6 is the source of `de949da2f` (Qwen4) with the same recipe; change 7 is the source of the merge commit `1493b6c36`, with the same recipe. The regression tests (see Tests) and the merge of upstream `f7c9e791e` (`3e914fdc2`) changed the source after it, so that recipe-only release was never cut: `potluck-llama-v0.4.0` builds its tagged commit, the fork on upstream `f7c9e791e` with the regression tests. See [docs/potluck-builds.md](docs/potluck-builds.md) for what a release contains, how to cut one, how to verify a download and how Potluck consumes it.
 
 ## Licence
 

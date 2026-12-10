@@ -12,6 +12,6 @@ Regression tests for these changes live in `tests/potluck/` (ctest label `potluc
 
 Until 2026-12-09 the fork also carried two upstream pull requests, [#32532](https://github.com/ggml-org/llama.cpp/pull/32532) (`rpc : add SUPPORTS_OP command`) and [#29791](https://github.com/ggml-org/llama.cpp/pull/29791) (`vulkan: add fp8 and scaled matmul support`). Both are merged upstream now, and the fork uses upstream's versions.
 
-Upstream base: [`5e01c729d7460409158a8b3c7e97c2056106d4de`](https://github.com/ggml-org/llama.cpp/commit/5e01c729d7460409158a8b3c7e97c2056106d4de) (2026-12-09), merged in. The RPC protocol version is 11.0.0, upstream's own; Potluck still runs host and workers from the same build. Build from the `potluck` branch.
+Upstream base: [`f7c9e791ea1695e3c3ae5912e387d707d37284d3`](https://github.com/ggml-org/llama.cpp/commit/f7c9e791ea1695e3c3ae5912e387d707d37284d3) (2026-12-09), merged in. The RPC protocol version is 11.0.0, upstream's own; Potluck still runs host and workers from the same build. Build from the `potluck` branch.
 
 What changed, why, the measurements and the technical reference: [CHANGELOG_FOR_POTLUCK.md](CHANGELOG_FOR_POTLUCK.md).
