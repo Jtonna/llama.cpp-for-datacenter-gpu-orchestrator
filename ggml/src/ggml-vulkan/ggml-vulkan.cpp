@@ -9710,7 +9710,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool kv_f16 = k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16;
     // cm2 dense is fast, so it needs a larger reduction to win.
     // With quantized K/V, sparse only breaks even around 16x (measured on RDNA3/RDNA4).
-    const int64_t min_ratio = tuning_params.path == FA_COOPMAT2 ? 4 : (kv_f16 ? 2 : 16);
+    // q8_0 K/V defaults to the f16 ratio (RDNA2 decode, see CHANGELOG_FOR_POTLUCK.md change 8). GGML_VK_FA_SPARSE_MIN_RATIO_Q8 sets it; 16 gives the upstream gate.
+    const bool kv_q8_0 = k_type_eff == GGML_TYPE_Q8_0 && v_type_eff == GGML_TYPE_Q8_0;
+    static const int64_t min_ratio_q8_0 = [] {
+        const char * env = getenv("GGML_VK_FA_SPARSE_MIN_RATIO_Q8");
+        return env && atoi(env) > 0 ? (int64_t) atoi(env) : (int64_t) 2;
+    }();
+    const int64_t min_ratio = tuning_params.path == FA_COOPMAT2 ? 4 : (kv_f16 ? 2 : (kv_q8_0 ? min_ratio_q8_0 : 16));
     // coopmat2 vector decode requires 8B strides.
     auto sparse_gather_aligned = [](const ggml_tensor * t) {
         return (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) ||
