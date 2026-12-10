@@ -2755,6 +2755,12 @@ private:
                 --it;
                 const auto & cur = **it;
 
+                // device-held checkpoints are few (--ctx-checkpoints-device) and go away first, so they neither
+                // are thinned here nor make a host-held checkpoint redundant
+                if (cur.dev_key >= 0) {
+                    continue;
+                }
+
                 const bool keep =
                     cur.id_task == id_task ||
                     it == slot.prompt.checkpoints.begin() ||

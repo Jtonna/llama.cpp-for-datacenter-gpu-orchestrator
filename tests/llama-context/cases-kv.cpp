@@ -290,6 +290,87 @@ private:
     bool on_device;
 };
 
+// - save two states of one sequence on the devices under two storage keys (llama_state_seq_get_data_dev)
+// - restore the older one, then the newer one: each must give back its host blob byte for byte
+// - a second save under a key replaces what the key held
+struct case_seq_dev_keys : ctx_test {
+    const char * name() const override { return "dev_keys"; }
+
+    const char * description() const override {
+        return "several on-device states of one sequence, kept under storage keys";
+    }
+
+    case_result run(model_run & mr) const override {
+        ctx_opts opts;
+        opts.n_ctx = 256;
+
+        auto ctx = mr.ctx(opts);
+        if (!ctx) {
+            return case_result::fail();
+        }
+        CTX_REQUIRE(mr.tokens.size() >= 6, "the prompt is too short for this case");
+
+        const uint32_t flags = LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
+        const int32_t key_a = (1 << 24) + 1;
+        const int32_t key_b = (1 << 24) + 2;
+
+        auto save_dev = [&](int32_t key, std::vector<uint8_t> & blob) {
+            blob.resize(llama_state_seq_get_size_ext(ctx.get(), 0, flags));
+            return llama_state_seq_get_data_dev(ctx.get(), blob.data(), blob.size(), 0, flags, key) == blob.size();
+        };
+        auto restore = [&](const std::vector<uint8_t> & blob, std::vector<uint8_t> & host_after) {
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            return set_seq_state(ctx.get(), 0, flags, blob) && get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, host_after);
+        };
+
+        std::vector<uint8_t> host_a, host_b, host_c, dev_a, dev_b, after;
+
+        // state A: three tokens
+        for (int i = 0; i < 3; ++i) {
+            CTX_REQUIRE(decode_one(ctx.get(), mr.tokens[i], i, 0), "decode failed");
+        }
+        CTX_REQUIRE(get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, host_a), "host save A failed");
+        CTX_REQUIRE(save_dev(key_a, dev_a), "device save A failed");
+
+        // state B: two more
+        for (int i = 3; i < 5; ++i) {
+            CTX_REQUIRE(decode_one(ctx.get(), mr.tokens[i], i, 0), "decode failed");
+        }
+        CTX_REQUIRE(get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, host_b), "host save B failed");
+        CTX_REQUIRE(save_dev(key_b, dev_b), "device save B failed");
+        if (blobs_equal(host_a, host_b)) {
+            return case_result::skip("the state does not change with more tokens");
+        }
+
+        CTX_REQUIRE(restore(dev_a, after), "restore of A failed");
+        CTX_REQUIRE(blobs_equal(host_a, after), "state A restored from its key is not byte-identical");
+
+        CTX_REQUIRE(restore(dev_b, after), "restore of B failed");
+        CTX_REQUIRE(blobs_equal(host_b, after), "state B restored from its key is not byte-identical");
+
+        // A again, after B was restored in between
+        CTX_REQUIRE(restore(dev_a, after), "second restore of A failed");
+        CTX_REQUIRE(blobs_equal(host_a, after), "state A is not byte-identical on its second restore");
+
+        // state C replaces A under key_a; B is untouched
+        CTX_REQUIRE(decode_one(ctx.get(), mr.tokens[5], 3, 0), "decode failed");
+        CTX_REQUIRE(get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, host_c), "host save C failed");
+        CTX_REQUIRE(save_dev(key_a, dev_a), "device save C failed");
+        CTX_REQUIRE(restore(dev_b, after), "restore of B failed after the key of A was reused");
+        CTX_REQUIRE(blobs_equal(host_b, after), "state B changed when the key of A was reused");
+        CTX_REQUIRE(restore(dev_a, after), "restore of C failed");
+        CTX_REQUIRE(blobs_equal(host_c, after), "state C restored from the reused key is not byte-identical");
+
+        // a freed key cannot be restored
+        llama_state_seq_free_dev(ctx.get(), key_b);
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        CTX_REQUIRE(llama_state_seq_set_data_ext(ctx.get(), dev_b.data(), dev_b.size(), 0, flags) == 0, "a freed key was restored");
+        llama_state_seq_free_dev(ctx.get(), key_a);
+
+        return case_result::pass();
+    }
+};
+
 //
 // sessions
 //
@@ -854,6 +935,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_seq_cp>(true));
     cases.push_back(std::make_unique<case_seq_cp_scatter>(false));
     cases.push_back(std::make_unique<case_seq_cp_scatter>(true));
+    cases.push_back(std::make_unique<case_seq_dev_keys>());
     cases.push_back(std::make_unique<case_state_roundtrip>());
     cases.push_back(std::make_unique<case_state_partial_size>());
     cases.push_back(std::make_unique<case_state_restore_failure>());
