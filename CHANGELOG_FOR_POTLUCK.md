@@ -298,7 +298,7 @@ Regression tests for the fork's own changes, so that an upstream sync that break
 | `file-load-fallback` | Default mode with a matching, a mismatching and a plain worker: the first reads its share, the other two get theirs over the socket, output identical |
 | `file-load-timeout` | `GGML_RPC_FILE_LOAD_TIMEOUT=2`, a worker stopped with `SIGSTOP` when the identity check reaches it, then when its first file read does: the host aborts (`SIGABRT`) with `rpc_file_load_timeout: endpoint=... command=FILE_IDENTITY` (then `SET_TENSOR_FILE`) `timeout_s=2`, within the timeout plus 30 s |
 | `file-load-digest` | `GGML_RPC_FILE_LOAD_DIGEST=1`: the same digests on a second load; when two workers swap shares their digests swap; three shares give three digests |
-| `set-tensor-delta` | Change 11: with `GGML_RPC_DELTA_MIN_SIZE=0`, every graph input goes as `SET_TENSOR_DELTA`, across prompts of other lengths; output identical; with `GGML_RPC_NO_DELTA=1` none is sent |
+| `set-tensor-delta` | Change 11: with `GGML_RPC_DELTA_MIN_SIZE=0`, every graph input goes as `SET_TENSOR_DELTA`, across prompts of other lengths; output identical; one request sends fewer tensor data bytes than with `GGML_RPC_NO_DELTA=1`, which sends no delta |
 | `rpc-supports-op-batched` | Change 10: through the proxy, prompts of five new lengths each send at most 2 `SUPPORTS_OP` requests (one batched request per new graph), a length seen before sends none; output identical afterwards. Without the change the same prompts send one request per queried node |
 | `known-gap-unreachable-worker-loads-locally` | Records the known gap below |
 

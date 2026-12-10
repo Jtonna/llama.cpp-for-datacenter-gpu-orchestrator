@@ -869,7 +869,9 @@ def c_set_tensor_delta(h: Harness) -> None:
     for n in (5, 23, 9):
         out = host.complete([1] + [300 + i for i in range(n - 1)], n_predict=4)
         check(out["tokens"] and len(out["tokens"]) == 4, f"prompt of {n} tokens: unexpected output {out}")
+    before = sum(x.tensor_bytes for x in proxies)
     out = host.complete()
+    sent_delta = sum(x.tensor_bytes for x in proxies) - before
     check(out == ref, f"output differs from the local reference after other prompts\n  got: {out['tokens']}\n  ref: {ref['tokens']}")
     deltas = [x.count(CMD_SET_TENSOR_DELTA) for x in proxies]
     host.stop()
@@ -879,9 +881,16 @@ def c_set_tensor_delta(h: Harness) -> None:
     proxies = [h.proxy(w) for w in workers]
     host = load_and_compare(h, [x.port for x in proxies], ref, {"GGML_RPC_DELTA_MIN_SIZE": "0", "GGML_RPC_NO_DELTA": "1"},
                             name="host-no-delta")
+    before = sum(x.tensor_bytes for x in proxies)
+    out = host.complete()
+    sent_full = sum(x.tensor_bytes for x in proxies) - before
     host.stop()
+    check(out == ref, f"GGML_RPC_NO_DELTA=1: output differs from the local reference")
     deltas = [x.count(CMD_SET_TENSOR_DELTA) for x in proxies]
     check(deltas == [0, 0], f"GGML_RPC_NO_DELTA=1 still sent SET_TENSOR_DELTA {deltas}")
+    # the same request: patches must carry fewer bytes than whole inputs (request headers not counted)
+    print(f"tensor data bytes for one request: delta {sent_delta}, full {sent_full}")
+    check(0 < sent_delta < sent_full, f"tensor data bytes for one request: delta {sent_delta}, full {sent_full}")
 
 
 @case("known-gap-unreachable-worker-loads-locally")
