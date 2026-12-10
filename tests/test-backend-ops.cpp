@@ -6721,6 +6721,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     const int64_t n_seqs;
     const bool    kda;
     const int64_t n_slots; // >0: use GET_ROWS(state_cache, s_copy) with non-zero slot index
+    const bool    inplace; // the state is read from the cache that the new state is copied to
 
     ggml_tensor * cpy_node      = nullptr;
     ggml_tensor * attn_out_node = nullptr;
@@ -6732,6 +6733,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
         }
         if (n_slots > 0) {
             s += "," + VAR_TO_STR(n_slots);
+        }
+        if (inplace) {
+            s += "," + VAR_TO_STR(inplace);
         }
         return s;
     }
@@ -6745,9 +6749,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
 
     test_gated_delta_net_cache_fusion(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 2, int64_t n_seqs = 1,
-            bool kda = false, int64_t n_slots = 0)
+            bool kda = false, int64_t n_slots = 0, bool inplace = false)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          kda(kda), n_slots(n_slots) {}
+          kda(kda), n_slots(n_slots), inplace(inplace) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t S_v = head_size;
@@ -6769,6 +6773,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
         ggml_set_name(beta,  "beta");
 
         ggml_tensor * state = nullptr;
+        ggml_tensor * inplace_cache = nullptr;
         if (n_slots > 0) {
             ggml_tensor * state_cache = ggml_new_tensor_2d(ctx, type, D, n_slots);
             ggml_tensor * s_copy      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
@@ -6777,6 +6782,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
             ggml_tensor * states_all  = ggml_get_rows(ctx, state_cache, s_copy);
             ggml_tensor * states_view = ggml_view_2d(ctx, states_all, D, n_seqs, states_all->nb[1], 0);
             state = ggml_reshape_4d(ctx, states_view, head_size, head_size, H_v, n_seqs);
+        } else if (inplace) {
+            inplace_cache = ggml_new_tensor_2d(ctx, type, D, n_seqs);
+            state = ggml_reshape_4d(ctx, inplace_cache, head_size, head_size, H_v, n_seqs);
         } else {
             state = ggml_new_tensor_4d(ctx, type, head_size, head_size, H_v, n_seqs);
         }
@@ -6804,7 +6812,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
                 ggml_row_size(gdn_out->type, attn_score_elems));
 
         // recurrent cache view [D, n_seqs]
-        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type, D, n_seqs);
+        ggml_tensor * cache = inplace_cache ? inplace_cache : ggml_new_tensor_2d(ctx, type, D, n_seqs);
         ggml_set_name(cache, "cache");
         ggml_tensor * dst = ggml_view_2d(ctx, cache,
                 D, n_seqs,
@@ -17004,6 +17012,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // gdn + cache cpy fusion
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1));
+    // the new state is stored over the state it was computed from (the recurrent cache of a decode step)
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   1, 1, false, 0, true));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 32, 128, 1, 1, false, 0, true));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   3, 2, false, 0, true));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1, true,  0, true));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   4, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   4, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 8, 32,   4, 2));

@@ -1121,6 +1121,9 @@ struct vk_device_struct {
     bool disable_fusion_mat_vec_gate_add; // GGML_VK_DISABLE_FUSION_MAT_VEC_GATE_ADD: mat-vec * sigmoid(scalar gate mat-vec) + residual
     bool disable_fusion_rms_norm_scale;   // GGML_VK_DISABLE_FUSION_RMS_NORM_SCALE: rms_norm + scale (the l2 norm of the delta-net q and k)
     bool disable_fusion_gdn_state_cpy;    // GGML_VK_DISABLE_FUSION_GDN_STATE_CPY: gated delta net + copy of its state into the cache
+    // test switches: take the fallback paths that otherwise depend on where the allocator put the tensors
+    bool test_moe_sum_stage_input;        // GGML_VK_TEST_MOE_SUM_STAGE_INPUT: always stage the input of MUL_MAT_ID_MUL_SUM
+    bool test_rope_fusion_overlap;        // GGML_VK_TEST_ROPE_FUSION_OVERLAP: treat RMS_NORM_MUL_ROPE as overlapping its input
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
     std::map<std::string, uint64_t> fusion_counts;

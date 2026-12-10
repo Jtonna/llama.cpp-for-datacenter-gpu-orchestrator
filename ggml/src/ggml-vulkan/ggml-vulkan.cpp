@@ -5987,6 +5987,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->disable_fusion_mat_vec_gate_add = getenv("GGML_VK_DISABLE_FUSION_MAT_VEC_GATE_ADD") != nullptr;
         device->disable_fusion_rms_norm_scale = getenv("GGML_VK_DISABLE_FUSION_RMS_NORM_SCALE") != nullptr;
         device->disable_fusion_gdn_state_cpy = getenv("GGML_VK_DISABLE_FUSION_GDN_STATE_CPY") != nullptr;
+        device->test_moe_sum_stage_input = getenv("GGML_VK_TEST_MOE_SUM_STAGE_INPUT") != nullptr;
+        device->test_rope_fusion_overlap = getenv("GGML_VK_TEST_ROPE_FUSION_OVERLAP") != nullptr;
         device->disable_stream_k = getenv("GGML_VK_DISABLE_STREAM_K") != nullptr;
         device->force_stream_k = getenv("GGML_VK_FORCE_STREAM_K") != nullptr;
 
@@ -9181,7 +9183,12 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     // const uint64_t ne23 = dst->ne[3];
 
     const bool x_non_contig = !ggml_vk_dim01_contiguous(src0);
-    const bool y_non_contig = !ggml_vk_dim01_contiguous(src1);
+    // MUL_MAT_ID_MUL_SUM: every row of the sum reads the whole input. Where the allocator put the sum over the
+    // input, the input is copied to the staging buffer first, as a non-contiguous input is.
+    const bool stage_y = (ctx->fused_mat_vec_post_flags & MAT_VEC_FUSION_FLAGS_SUM_EXPERTS) != 0 &&
+        (ctx->device->test_moe_sum_stage_input ||
+         ggml_vk_tensors_overlap(src1, cgraph->nodes[node_idx + ctx->num_additional_fused_ops], false));
+    const bool y_non_contig = !ggml_vk_dim01_contiguous(src1) || stage_y;
 
     const bool f16_f32_kernel = src1->type == GGML_TYPE_F32;
     bool quantize_y = ctx->device->integer_dot_signed && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst) && ggml_vk_should_use_mmvq(ctx->device, ne01, ne12, ne10, src0->type);
@@ -16414,10 +16421,13 @@ static int ggml_vk_can_fuse_moe_sum(const ggml_backend_vk_context * ctx, const s
     if (!ggml_is_contiguous(dst) || get_misalign_bytes(ctx, dst) != 0) {
         return 0;
     }
-    // every row of the result reads all of the input: when the allocator put the result over an input,
-    // fall back to MUL_MAT_ID_MUL + MULTI_ADD
+    // every row of the result reads all of the input. An f32 input under the result is staged first
+    // (see ggml_vk_mul_mat_vec_id_q_f16); the result over the weights or the ids falls back to MUL_MAT_ID_MUL + MULTI_ADD
     for (int s = 0; s < GGML_MAX_SRC; ++s) {
-        if (mmid->src[s] && ggml_vk_tensors_overlap(mmid->src[s], dst, false)) {
+        if (mmid->src[s] == nullptr || !ggml_vk_tensors_overlap(mmid->src[s], dst, false)) {
+            continue;
+        }
+        if (s != 1 || mmid->src[1]->type != GGML_TYPE_F32) {
             return 0;
         }
     }
@@ -17366,7 +17376,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
         // Check whether fusion would overwrite src operands while they're still in use.
         // If so, disable fusion.
-        if (ctx->num_additional_fused_ops) {
+        // MUL_MAT_ID_MUL_SUM checked its own overlaps and stages an input under the result
+        if (ctx->num_additional_fused_ops && (ctx->fused_mat_vec_post_flags & MAT_VEC_FUSION_FLAGS_SUM_EXPERTS) == 0) {
+          // second pass: RMS_NORM_MUL in place of an RMS_NORM_MUL_ROPE that overlaps
+          for (int overlap_pass = 0; overlap_pass < 2; ++overlap_pass) {
             // There are up to two output nodes - topk_moe has two.
             uint32_t bits = ctx->fused_ops_write_mask & ~(1 << ctx->num_additional_fused_ops);
             ggml_tensor *output_nodes[2] {};
@@ -17377,7 +17390,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 output_nodes[1] = cgraph->nodes[i + output_idx];
             }
 
-            bool need_disable = false;
+            bool need_disable = overlap_pass == 0 && ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE && ctx->device->test_rope_fusion_overlap;
 
             for (int j = 0; j < 2; ++j) {
                 ggml_tensor *dst = output_nodes[j];
@@ -17408,7 +17421,22 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                     }
                 }
             }
-            if (need_disable) {
+            if (!need_disable) {
+                break;
+            }
+            // The rope cannot run in place, but the norm and its weights can: keep those two fused
+            // (a chain that the allocator computes in place, as Qwen4's K and indexer q are).
+            if (overlap_pass == 0 && ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE &&
+                ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_ops_write_mask = 1 << 1;
+                ctx->fused_rms_norm_mode = RMS_NORM_MUL;
+                fusion_string = "RMS_NORM_MUL";
+                op_srcs_fused_elementwise[0] = true;
+                op_srcs_fused_elementwise[1] = true;
+                continue;
+            }
+            {
                 ctx->num_additional_fused_ops = 0;
                 ctx->fused_ops_write_mask = 1;
                 ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
@@ -17421,6 +17449,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }
+            break;
+          }
         }
 
         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
