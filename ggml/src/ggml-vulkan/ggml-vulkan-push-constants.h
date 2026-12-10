@@ -71,6 +71,8 @@ struct vk_mat_vec_push_constants {
     uint32_t ne12;
     uint32_t broadcast2;
     uint32_t broadcast3;
+    float post_scale;   // MAT_VEC_FUSION_FLAGS_POST_SCALE
+    uint32_t post_rows; // MAT_VEC_FUSION_FLAGS_SILU_OUT
 };
 
 struct vk_mat_vec_p021_push_constants {
