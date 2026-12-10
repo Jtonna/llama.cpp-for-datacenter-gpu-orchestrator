@@ -4,7 +4,9 @@
 #include "common.h"
 #include "fit.h"
 #include "log.h"
+#include "speculative.h"
 
+#include <algorithm>
 #include <cinttypes>
 
 #if defined(_MSC_VER)
@@ -25,6 +27,23 @@ int llama_fit_params(int argc, char ** argv) {
 
     llama_backend_init();
     llama_numa_init(params.numa);
+
+    // -np auto as llama-server resolves it
+    if (params.n_parallel < 0) {
+        params.n_parallel = 4;
+        params.kv_unified = true;
+    }
+
+    // size the outputs as llama-server does (server_output_limits): it keeps logits only for the positions it
+    // samples, so the compute buffer measured here is the server's; without this the pp graph holds logits for
+    // the whole ubatch (235 MiB more for a 248k vocab at -ub 512). Embedding and pooling runs keep every output.
+    if (!params.embedding &&
+            (params.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED || params.pooling_type == LLAMA_POOLING_TYPE_NONE)) {
+        const auto limits = common_speculative_get_output_limits(
+                params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
+        params.n_outputs_max         = std::max<int32_t>(1, limits.total);
+        params.n_outputs_max_per_seq = std::max<int32_t>(1, limits.per_seq);
+    }
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
