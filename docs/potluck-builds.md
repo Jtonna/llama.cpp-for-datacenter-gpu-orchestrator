@@ -90,8 +90,9 @@ git tag -a potluck-llama-v0.1.0 -m "Potluck llama v0.1.0" <commit>
 git push origin potluck-llama-v0.1.0
 ```
 
-The workflow builds both platforms in parallel (expect about an hour, most of
-it the CUDA build), assembles the assets, creates the release as a draft, downloads
+The workflow first runs the workflow `potluck tests` (both jobs, see Tests
+below) and stops when a test fails; then it builds both platforms in parallel
+(expect about an hour, most of it the CUDA build), assembles the assets, creates the release as a draft, downloads
 the uploaded assets again and verifies them, and only then publishes it. A tag
 is released once; to rebuild, cut a new tag.
 

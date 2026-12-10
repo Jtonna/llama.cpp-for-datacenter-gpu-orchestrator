@@ -25,7 +25,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The fork's tests and the full test suite (.github/workflows/potluck-tests.yml). Nothing is built for release or
+  # published unless they pass.
+  test:
+    uses: ./.github/workflows/potluck-tests.yml
+    permissions:
+      contents: read
+
   build:
+    needs: test
     name: build ${{ matrix.platform }}
     runs-on: ubuntu-24.04
     timeout-minutes: 300

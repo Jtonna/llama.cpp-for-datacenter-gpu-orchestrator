@@ -232,7 +232,7 @@ The two commands are numbered right after `RPC_CMD_SUPPORTS_OP`, upstream's last
 
 ## Tests
 
-Regression tests for the fork's own changes, so that an upstream sync that breaks them fails loudly. The workflow `potluck tests` runs them on every push to `potluck` and `sync/**` and on pull requests into `potluck` (see [docs/potluck-builds.md](docs/potluck-builds.md), "Tests").
+Regression tests for the fork's own changes, so that an upstream sync that breaks them fails loudly. The workflow `potluck tests` runs them on every push to `potluck` and `sync/**` and on pull requests into `potluck`, and every release runs them first (see [docs/potluck-builds.md](docs/potluck-builds.md), "Tests").
 
 **At build time.** `ggml/src/ggml-rpc/ggml-rpc.cpp` fails to compile when the wire layout moves: protocol version other than 11.0; `RPC_CMD_SUPPORTS_OP` other than 23; the two fork commands not at 24 and 25 directly after it, or any command between them and `RPC_CMD_NONE`; sizes of the HELLO response and of the fork's requests and answers; the reason codes and file load status values; the fork's HELLO bits (`1 << 7`, retired, is kept reserved). Every HELLO flag must be listed in one switch, compiled with `-Wswitch` as an error: a flag that upstream adds fails the build until it is listed, and one that takes a fork bit fails as a duplicate case. After such a failure, check the change against upstream and this file, then update the numbers.
 
