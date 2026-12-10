@@ -185,6 +185,59 @@ Made on `potluck` at `cd0148a68`, next to changes 8 and 10 (separate branches); 
 - **Not estimated, and why:** the cuBLAS handle (about 66 MiB per context on the 5060; it is library state made by `cublasCreate`, its size is not exposed); RPC workers' scratch (a worker's Vulkan backend grows the same way as the host's, 60.85 MiB at 15.3k cells on .103, but the client has no estimate call for a remote backend; a new RPC command would do it); process memory of llama-server on a PS5 (RSS 217 -> 759 MiB base, 237 -> 897 MiB MTP over one 15k request: mapped program, lazily touched CPU buffers).
 - **Checked:** OMEN RTX 5060, Potluck's CUDA recipe, Qwen4 35B-A3B `-ngl 99 --n-cpu-moe 99 -c 16384` q8_0, one 15.2k-token request: real scratch held after the run 72.00 MiB on the target (workspace 32 + pool 40, from an f16 4 x 1 x 8192 matmul on the cuBLAS path) and 42 on the MTP draft context; the estimate is 72 and 42. fit-params compute 285 and draft compute 262 against the server's 284.90 and 261.01. PS5s, fork Vulkan build `fd4990884`, qwen3.8-27B Q4_K_M `-c 16384` q8_0, host .122 plus one RPC worker .103, the same request: estimate 64 MiB on Vulkan0 for the target and for the MTP draft; real 60.85 at exit for each (60 MiB dequant at 15,360 cells + 0.85 split_k; at the full 16,384 cells it would be 64.85). The host's MemAvailable drop after the request against the server's own projection plus scratch: base 8,931 MiB real vs 8,948 projected; MTP 9,733 vs 9,711.
 
+## 15. Vulkan fusion round 2: delta-net state stored in place (2026-12-10, `ddcaf8c7c`, `ca79a0834`, branch `perf/vk-moe-fusion-2`, for v0.4.4, not released yet)
+
+- **What Potluck needed:** more of the same as change 13. After it, one PS5 stage of Qwen4 (12 layers) took 4.00 ms of GPU time per token; the delta net and the 2 MB copy of its new state into the recurrent cache were 227 µs of that.
+- **What the fork changed:** `ggml/src/ggml-vulkan` only.
+  - `GATED_DELTA_NET_STATE_CPY`: the delta net writes its new state into the recurrent cache itself (a second output binding; in place when the cache is also the state input). Plain shader, up to 63 tokens, one state slot, no replay.
+  - `RMS_NORM_MUL` is kept when `RMS_NORM_MUL_ROPE` fails the overlap check (before, both fusions were lost).
+  - The expert sum of change 13 stages its input when the allocator put the result over the mat-vec's input: 8 of 12 layers fuse instead of 7.
+- **Exactness:** the delta-net change stores the same values. The other two change the rounding order only.
+- **How Potluck uses it:** nothing to set. Off switch: `GGML_VK_DISABLE_FUSION_GDN_STATE_CPY`.
+- **Compatibility:** Vulkan backend only; no RPC change. Workers of this build serve a `potluck-llama-v0.4.3` host.
+- **Tests:** on a PS5 (RADV) and lavapipe: `GATED_DELTA_NET_CACHE_FUSION` 12 of 12 with four new in-place cases, `GATED_DELTA_NET` 98 of 98, `MOE_DOWN_SUM` 35 of 35 also with `GGML_VK_TEST_MOE_SUM_STAGE_INPUT=1`, `RMS_NORM_MUL_ROPE` 478 of 478 also with `GGML_VK_TEST_ROPE_FUSION_OVERLAP=1`.
+- **Checked:** `.github/potluck/test.sh --potluck-only` at `ca79a0834`: 19 of 19 passed.
+- **Measured effect:** GPU time per decode graph on the stage 4.00 to 3.87 ms (-3.3 %), 488 to 472 dispatches. End to end on Qwen4 (three PS5 workers at 2230 MHz, CUDA host last, host and baseline workers v0.4.3), four loads per arm: 18.34 to 18.13 ms per token (-0.20 ms, -1.1 %). Quality check on a cached 26.7k-token document: 20 of 20 answers and 10 of 10 tool calls.
+- **Open:** four q6_K layers of the stage still take the two-dispatch expert sum, for a reason not found.
+
+## 16. `--checkpoint-near-min-step N`: one context checkpoint per short append instead of three (2026-12-10, `950f263de`, for v0.4.4, not released yet)
+
+- **What Potluck needed:** a shorter time to first token for agent traffic. In 2,134 agent-style Qwen3.6 requests from production host logs, context checkpoints were 37 % of the prompt time: for a recurrent model each one copies the recurrent state (63 MiB for Qwen4 and Qwen3.6, 150 MiB for Qwen3.8) from the devices to the host, 0.46 to 0.58 s over 1 GbE for the RPC share.
+- **What stock llama.cpp did:** a request that appends a few tokens to a cached prompt makes three checkpoints: where the new tokens start, one batch later, and 4 tokens before the end. `--ctx-checkpoints` only caps how many are kept; `--checkpoint-min-step` only spaces the ones inside a long prompt.
+- **What the fork changed:** `tools/server/server-context.cpp`, `common/`. With `--checkpoint-near-min-step N` (env `LLAMA_ARG_CHECKPOINT_NEAR_MIN_STEP`, default 0 = off), a checkpoint before the final batch is skipped while the previous checkpoint is at most N tokens back. The checkpoint at the end of the prompt is always made.
+- **How Potluck uses it:** `--checkpoint-near-min-step 2048` for every profile.
+- **Compatibility:** host only; no RPC or worker change. Off by default.
+- **Checked:** `.github/potluck/test.sh --potluck-only` at `950f263de`: 20 of 20 passed. A five-turn conversation with two forced divergences on the CPU: creates per request 3, 3, 3, 3, 3 without the flag and 2, 1, 1, 1, 1 with it; the same tokens evaluated, the same restore targets, identical text.
+- **Measured effect:** see change 17 (the middle column of its table).
+
+## 17. Context checkpoints kept on the devices: `--ctx-checkpoints-device N` (2026-12-10, `bf9798162` to `117cc2915`, branch `perf/ckpt-on-device`, for v0.4.4, not released yet)
+
+- **What Potluck needed:** the rest of the checkpoint cost of change 16 gone: the one checkpoint left per request still crossed the network, and so did every restore.
+- **What stock llama.cpp did:** it has a device path for sequence state (`LLAMA_STATE_SEQ_FLAGS_ON_DEVICE`: the tensors are copied into device buffers, the host keeps the metadata), but it holds one copy per sequence and the server does not use it. Its writer did not check the buffer allocation.
+- **What the fork changed:**
+  - `llama_state_seq_get_data_dev(ctx, dst, size, seq_id, flags, key)` stores the device copy under a caller-chosen key, so several states of one sequence exist side by side; `llama_state_seq_free_dev(ctx, key)` frees one. A failed device allocation now fails the save instead of going unnoticed.
+  - The server keeps the newest N checkpoints of a slot on the devices (`--ctx-checkpoints-device N`, env `LLAMA_ARG_CTX_CHECKPOINTS_DEVICE`, default 0 = all on the host). When a new one needs room, the oldest device-held one is dropped. A checkpoint more than `--checkpoint-min-step` tokens past the last host-held one (or the prompt start) is still copied to the host, so a restore that reaches past the device-held ones re-reads at most that much.
+  - Device buffers are reused: device memory is N x slots copies after warm-up. If the device save fails, the checkpoint is made on the host and a warning is logged. Device-held checkpoints are left out of slot save files and of the host prompt cache (`--cache-ram`).
+- **Why no RPC change:** two tensors on the same endpoint are copied with `RPC_CMD_COPY_TENSOR` inside the worker, also for ranges (views); Vulkan copies buffer to buffer. Workers of `potluck-llama-v0.4.3` already do it.
+- **Memory on a device, per checkpoint:** the model's checkpoint size times the share of its recurrent layers on that device. Qwen4 35B-A3B with 28/28/28/16: 18.8 to 19.1 MiB on each PS5, 6.3 MiB on the host GPU. A consumer has to count N x slots of these per device.
+- **How Potluck uses it:** `--ctx-checkpoints-device 2` as one fleet-wide setting, together with change 16. In 130 production host logs, none of 520 restores reached past the newest request-end checkpoint except 66 to a checkpoint at the very start of the prompt.
+- **Compatibility:** host only. With a worker that refuses the copy, the host copies through itself (as slow as before). Off by default.
+- **Tests:** `test-llama-context` case `dev_keys` (two keys, restore in both orders, key reuse, a freed key is refused): 152 of the 156 generated models pass, 4 are skipped (diffusion models), on the CPU and on lavapipe; also through a lavapipe `rpc-server`. Server conversation tests on the CPU and with a loopback `rpc-server`, text compared with the unflagged build: divergences, a slot saved to the prompt cache and restored, a worker that refuses every copy, a worker that refuses allocations. The two failing workers use `rpc-server` test hooks that exist only in a build with `-DGGML_RPC_TEST_HOOKS=ON` (off in release builds).
+- **Checked:** `.github/potluck/test.sh --potluck-only` at `c00fd3daf`: 20 of 20 passed.
+- **Measured effect:** on 2026-12-10, PS5 GPUs at 2230 MHz, a 15.7k-token cached prefix, one load per arm, one host program for all arms, `potluck-llama-v0.4.3` workers. Text identical in every turn.
+
+  | time to first token | without the flags | change 16 | changes 16 and 17, N = 2 |
+  |---|---|---|---|
+  | Qwen4, three PS5 workers and the CUDA host: short append, median of 6 | 2.25 s | 1.13 s | 0.60 s |
+  | Qwen4: 1.5k-token append | 7.93 s | 6.78 s | 6.24 s |
+  | Qwen4: edited reply (a restore) | 2.77 s | 1.62 s | 0.63 s |
+  | Qwen3.6, PS5 host and two PS5 workers: short append, median of 6 | 1.78 s | 0.85 s | 0.39 s |
+  | Qwen3.6: 1.5k-token append | 5.86 s | 4.71 s | 4.26 s |
+  | Qwen3.6: edited reply (a restore) | 2.38 s | 1.42 s | 0.55 s |
+
+  One checkpoint: 553 ms over the network, 22 ms on the devices (Qwen4). Five loads and unloads against workers that stayed up: no growth in worker memory.
+- **Open:** a conversation that returns from the host prompt cache has no device-held checkpoints, so an edit right after the return re-reads the prompt. A worker keeps about 65 MB after its first load and unload, with or without this change.
+
 ## Measured results
 
 These are measurements on the fork's authors' own cluster and network, not general benchmarks. Other hardware or networks will give different numbers.
