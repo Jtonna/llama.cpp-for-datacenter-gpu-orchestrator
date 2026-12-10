@@ -9604,7 +9604,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         return t->nb[1] % in == 0 && t->nb[2] % in == 0 && t->nb[3] % in == 0 && ggml_vk_tensor_buffer_offset(ctx, t) % in == 0;
     };
     auto vk_dev = ctx->device.get();
-    const bool xe_fa_supported_platform = vk_dev->xe_fa_support && vk_dev->properties.deviceID != 0xFD80 && vk_dev->properties.deviceID != 0xFD81;
+    // (the size-only probe has no buffers to check alignment on, so it leaves out the Intel Xe path)
+    const bool xe_fa_supported_platform = !ctx->scratch_probe && vk_dev->xe_fa_support && vk_dev->properties.deviceID != 0xFD80 && vk_dev->properties.deviceID != 0xFD81;
     const bool xe_fa_candidate = xe_fa_supported_platform && neq0 % 32 == 0 && nev0 % 16 == 0 &&
                                  q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
                                  mask != nullptr && mask->type == GGML_TYPE_F16 &&
@@ -9662,6 +9663,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool compact_cell_major = compact_kv && kv_raw_strided && ctx->device->architecture == vk_device_architecture::AMD_RDNA4;
     const ggml_type k_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : k->type;
     const ggml_type v_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : v->type;
+
+    if (ctx->scratch_probe) {
+        // size only: the K/V dequant scratch (prealloc_x) is the part that grows with the context
+        if (use_dequant_kv) {
+            ctx->probe_size_x = std::max<size_t>(ctx->probe_size_x, dequant_kv_sz);
+        }
+        return;
+    }
 
     // N=32 avoids the cm1 prefill block_rows doubling
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
@@ -17612,6 +17621,23 @@ static size_t ggml_backend_vk_scratch_size(ggml_backend_t backend) {
     return size;
 }
 
+// scratch this backend will grow to when it runs these nodes (no data touched, nothing recorded); today only the
+// flash-attention K/V dequant buffer, the part that grows with the context
+static size_t ggml_backend_vk_graph_scratch_estimate(ggml_backend_t backend, ggml_tensor * const * nodes, int n_nodes) {
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
+    ctx->scratch_probe = true;
+    ctx->probe_size_x  = 0;
+    vk_context none;
+    for (int i = 0; i < n_nodes; i++) {
+        ggml_tensor * node = nodes[i];
+        if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+            ggml_vk_flash_attn(ctx, none, node->src[0], node->src[1], node->src[2], node->src[3], node->src[4], node);
+        }
+    }
+    ctx->scratch_probe = false;
+    return ctx->probe_size_x;
+}
+
 bool ggml_backend_is_vk(ggml_backend_t backend) {
     return backend != NULL && ggml_guid_matches(backend->guid, ggml_backend_vk_guid());
 }
@@ -18674,6 +18700,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_get_scratch_size") == 0) {
         return (void *) ggml_backend_vk_scratch_size;
+    }
+    if (strcmp(name, "ggml_backend_graph_scratch_estimate") == 0) {
+        return (void *) ggml_backend_vk_graph_scratch_estimate;
     }
     if (strcmp(name, "ggml_backend_fusion_stats_init") == 0) {
         return (void *) ggml_backend_vk_fusion_stats_init;

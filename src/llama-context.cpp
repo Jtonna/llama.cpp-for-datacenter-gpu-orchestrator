@@ -782,6 +782,33 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
+void llama_context::scratch_estimate(ggml_cgraph * gf) {
+    using estimate_fn_t = size_t (*)(ggml_backend_t, ggml_tensor * const *, int);
+    backend_scratch_est.resize(backends.size(), 0);
+    std::vector<ggml_tensor *> nodes;
+    for (size_t i = 0; i < backends.size(); i++) {
+        ggml_backend_t backend = backends[i].get();
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto * fn = reg ? (estimate_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_scratch_estimate") : nullptr;
+        if (fn == nullptr) {
+            continue;
+        }
+        nodes.clear();
+        for (int j = 0; j < ggml_graph_n_nodes(gf); j++) {
+            ggml_tensor * node = ggml_graph_node(gf, j);
+            if (ggml_backend_sched_get_tensor_backend(sched.get(), node) == backend) {
+                nodes.push_back(node);
+            }
+        }
+        const size_t est = fn(backend, nodes.data(), (int) nodes.size());
+        backend_scratch_est[i] = std::max(backend_scratch_est[i], est);
+        if (est > 0) {
+            LLAMA_LOG_INFO("%s: %10s scratch estimate = %8.2f MiB\n", __func__, ggml_backend_name(backend), est / 1024.0 / 1024.0);
+        }
+    }
+}
+
 void llama_context::sched_reserve() {
     if (!sched_need_reserve) {
         return;
@@ -911,6 +938,9 @@ void llama_context::sched_reserve() {
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
         }
+
+        // the pp graph at the full KV size is the worst case for the scratch that grows with the context
+        scratch_estimate(gf);
     }
 
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -4204,9 +4234,17 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     for (const auto & [buft, size] : model.memory_breakdown_lazy()) {
         ret[buft].model_lazy += size;
     }
-    // backend scratch: memory the backends hold outside any ggml buffer, grown at run time
-    for (const auto & backend : backends) {
+    // backend scratch: memory the backends hold outside any ggml buffer, grown at run time;
+    // a fit pass (no_alloc) runs nothing, so it reports the estimate for the reserved graphs instead
+    for (size_t ib = 0; ib < backends.size(); ib++) {
+        const auto & backend = backends[ib];
         ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+        if (model.no_alloc()) {
+            if (dev && ib < backend_scratch_est.size()) {
+                ret[ggml_backend_dev_buffer_type(dev)].scratch += backend_scratch_est[ib];
+            }
+            continue;
+        }
         ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
         if (reg == nullptr) {
             continue;

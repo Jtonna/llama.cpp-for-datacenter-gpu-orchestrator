@@ -106,6 +106,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
             ret.back().mb.compute    += mb.compute;
             ret.back().mb.model_lazy += mb.model_lazy;
             ret.back().mb.output     += mb.output;
+            ret.back().mb.scratch    += mb.scratch;
             continue;
         }
 
@@ -120,6 +121,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
                 ret[i].mb.compute    += mb.compute;
                 ret[i].mb.model_lazy += mb.model_lazy;
                 ret[i].mb.output     += mb.output;
+                ret[i].mb.scratch    += mb.scratch;
                 break;
             }
         }
@@ -1331,6 +1333,7 @@ void common_fit_print(
                         mb_draft[id].context    += measured[je].mb.context;
                         mb_draft[id].compute    += measured[je].mb.compute;
                         mb_draft[id].output     += measured[je].mb.output;
+                        mb_draft[id].scratch    += measured[je].mb.scratch;
                         break;
                     }
                 }
@@ -1356,6 +1359,7 @@ void common_fit_print(
                 {"context", common_fit_mib_ceil(mb.context)},
                 {"compute", common_fit_mib_ceil(mb.compute)},
                 {"output",  common_fit_mib_ceil(mb.output)},
+                {"scratch", common_fit_mib_ceil(mb.scratch)},
                 {"self",    common_fit_mib_ceil(resident)},
             };
             self += resident;
@@ -1375,6 +1379,8 @@ void common_fit_print(
                 {"context",     common_fit_mib_ceil(mb.context)},
                 {"compute",     common_fit_mib_ceil(mb.compute)},
                 {"output",      common_fit_mib_ceil(mb.output)},
+                // backend memory outside ggml buffers at the worst case (estimate, not in self)
+                {"scratch",     common_fit_mib_ceil(mb.scratch)},
             };
             size_t self = mb.model + mb.context + mb.compute + mb.output;
             j_draft(id, row, self);

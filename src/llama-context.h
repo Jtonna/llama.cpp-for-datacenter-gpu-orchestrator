@@ -57,6 +57,7 @@ struct llama_context {
     //   - changing attention type
     //   - etc.
     void sched_reserve();
+    void scratch_estimate(ggml_cgraph * gf); // backend scratch for the nodes of gf each backend runs
 
     void synchronize();
 
@@ -456,6 +457,7 @@ private:
     std::vector<ggml_backend_t>             backend_ptrs;
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
+    std::vector<size_t>                     backend_scratch_est;  // backend scratch the reserved graphs will need
 
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
     std::array<llm_graph_result_ptr, 2> gf_res_prev;

@@ -1366,6 +1366,9 @@ struct ggml_backend_vk_context {
     size_t semaphore_idx, binary_semaphore_idx, event_idx;
     ggml_vk_garbage_collector gc;
     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
+    // size-only probe (ggml_backend_graph_scratch_estimate): ops record their scratch need here and return before recording
+    bool scratch_probe = false;
+    size_t probe_size_x = 0;
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};

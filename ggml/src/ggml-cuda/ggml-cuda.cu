@@ -3955,6 +3955,25 @@ static size_t ggml_backend_cuda_scratch_size(ggml_backend_t backend) {
     return size;
 }
 
+// scratch this backend will hold after running these nodes: the cuBLAS workspace of its handle (made on the
+// first matmul); the FA f16 K/V copies are in the compute buffer (get_alloc_size), the pool stays at a few MiB
+static size_t ggml_backend_cuda_graph_scratch_estimate(ggml_backend_t backend, ggml_tensor * const * nodes, int n_nodes) {
+    const ggml_backend_cuda_context * ctx = (const ggml_backend_cuda_context *) backend->context;
+    bool has_mul_mat = false;
+    for (int i = 0; i < n_nodes && !has_mul_mat; i++) {
+        has_mul_mat = nodes[i]->op == GGML_OP_MUL_MAT || nodes[i]->op == GGML_OP_MUL_MAT_ID;
+    }
+    if (!has_mul_mat) {
+        return 0;
+    }
+#if defined(GGML_USE_HIP)
+    return 32 * 1024 * 1024;
+#else
+    const int cc = ggml_cuda_info().devices[ctx->device].cc;
+    return (cc >= GGML_CUDA_CC_HOPPER) ? 32 * 1024 * 1024 : 4 * 1024 * 1024;
+#endif
+}
+
 bool ggml_backend_is_cuda(ggml_backend_t backend) {
     return backend != NULL && ggml_guid_matches(backend->guid, ggml_backend_cuda_guid());
 }
@@ -4947,6 +4966,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_scratch_size") == 0) {
         return (void *)ggml_backend_cuda_scratch_size;
+    }
+    if (strcmp(name, "ggml_backend_graph_scratch_estimate") == 0) {
+        return (void *)ggml_backend_cuda_graph_scratch_estimate;
     }
     return nullptr;
 }
