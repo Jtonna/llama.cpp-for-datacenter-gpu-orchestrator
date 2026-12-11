@@ -967,7 +967,7 @@ def c_spec_sampler_clone(h: Harness) -> None:
     """Speculative decoding with a 1-token draft (the model drafts for itself) clones the slot sampler only when a
     rejected draft restores a checkpoint. At temperature 0 the tokens equal the reference run; at temperature 1 with
     a fixed seed two runs give the same tokens and the full count."""
-    ref = reference(h)["output"]["tokens"]
+    ref = reference(h)["tokens"]
     w = h.worker(name="worker-spec")
     host = h.host([w.port], extra=["-md", str(h.model), "-ngld", "99", "--spec-type", "draft-simple",
                                    "--spec-draft-n-max", "1"], name="host-spec")
