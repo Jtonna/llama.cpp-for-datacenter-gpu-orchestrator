@@ -15410,20 +15410,31 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_moe_down_sum(type_a, 8, 2, 67, 1, 256));
         test_cases.emplace_back(new test_moe_down_sum(type_a, 16, 15, 33, 1, 256, true));
         test_cases.emplace_back(new test_moe_down_sum(type_a, 16, 8, 2048, 3, 512));
+        // 2 tokens (the MTP verify batch): one dispatch per token, weights indexed by slot + token * n_used
+        test_cases.emplace_back(new test_moe_down_sum(type_a, 16, 8, 2048, 2, 512));
+        test_cases.emplace_back(new test_moe_down_sum(type_a, 16, 8, 2048, 2, 512, true));
+        // 16 slots: too many nodes for the sum, MUL_MAT_ID_MUL alone at 2 tokens
+        test_cases.emplace_back(new test_moe_down_sum(type_a, 32, 16, 64, 2, 256));
         for (bool res_first : { true, false }) {
             test_cases.emplace_back(new test_mul_mat_gate_add(type_a, 2048, 1, 512, res_first));
             test_cases.emplace_back(new test_mul_mat_gate_add(type_a, 67, 1, 256, res_first));
             test_cases.emplace_back(new test_mul_mat_gate_add(type_a, 2048, 3, 512, res_first));
+            test_cases.emplace_back(new test_mul_mat_gate_add(type_a, 2048, 2, 512, res_first));
+            test_cases.emplace_back(new test_mul_mat_gate_add(type_a, 67, 2, 256, res_first));
         }
         test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 260, 256, 8192, 1, 0.25f));
         test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 67, 63, 512, 1, -1.5f));
         test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 33, 33, 256, 1, 0.25f));
         test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 260, 256, 2048, 3, 0.25f));
+        test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 260, 256, 8192, 2, 0.25f));
+        test_cases.emplace_back(new test_mul_mat_scale_silu(type_a, 67, 63, 512, 2, -1.5f));
 
         for (bool gate_last : { false, true }) {
             test_cases.emplace_back(new test_mul_mat_glu(type_a, false, 1, 1, 512, 1, 2048, gate_last));
             test_cases.emplace_back(new test_mul_mat_glu(type_a, false, 1, 1, 33, 1, 256, gate_last));
             test_cases.emplace_back(new test_mul_mat_glu(type_a, false, 1, 1, 512, 5, 2048, gate_last));
+            test_cases.emplace_back(new test_mul_mat_glu(type_a, false, 1, 1, 512, 2, 2048, gate_last));
+            test_cases.emplace_back(new test_mul_mat_glu(type_a, false, 1, 1, 33, 2, 256, gate_last));
             test_cases.emplace_back(new test_mul_mat_glu(type_a, true, 16, 8, 512, 1, 2048, gate_last));
             test_cases.emplace_back(new test_mul_mat_glu(type_a, true, 16, 8, 512, 3, 2048, gate_last));
             test_cases.emplace_back(new test_mul_mat_glu(type_a, true, 8, 4, 65, 1, 256, gate_last, true));
