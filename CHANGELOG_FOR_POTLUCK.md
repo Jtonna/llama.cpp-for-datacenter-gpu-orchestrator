@@ -239,7 +239,7 @@ Made on `potluck` at `cd0148a68`, next to changes 8 and 10 (separate branches); 
 - **Release:** `potluck-llama-v0.4.4` (`db83191c4`), with changes 14 to 16 and the draft/MTP parts of change 12; live in Potluck v115 since 2026-12-11 01:51 UTC. Potluck passes `--checkpoint-near-min-step 2048 --ctx-checkpoints-device 2` for every profile; five profiles whose tightest device has no room for the two copies keep `--ctx-checkpoints-device 0`. Through Potluck after the switch: Qwen4 decode 50.8 tokens/s on 1.1k prompts and 45.1 at 27.6k (50.8 and 44.5 on v0.4.3), the server's prefill figure on 1.1k prompts 286 tokens/s (188, because the prompt time no longer holds three state copies); Qwen3.6 on a console host 70.8 and 57.3 (69.8 and 56.5), prefill 521 (373); Qwen3.8 27B 18.2 (18.0), prefill 142 (114). Measured per checkpoint on a device: 53 MiB per worker for Qwen3.8 27B on three consoles, 320 MiB for gemma-4-12b at 16k on one (the whole window).
 - **Open:** a conversation that returns from the host prompt cache has no device-held checkpoints, so an edit right after the return re-reads the prompt. A worker keeps about 65 MB after its first load and unload, with or without this change.
 
-## 18. Faster MoE expert mat-vecs on AMD RDNA (Vulkan) (2026-12-11, `4fd24aebd`, `0296cbc60`, branch `perf/vk-moe-matvec`, not released yet)
+## 18. Faster MoE expert mat-vecs on AMD RDNA (Vulkan) (2026-12-11, `4fd24aebd`, `0296cbc60`, `91f8a6a8e`, release `potluck-llama-v0.4.5`)
 
 - **What Potluck needed:** faster decode of the MoE models on the consoles. Profiles of Qwen4 and Qwen3.6 workers showed the experts' down projection (2048 rows of 512 weights, 8 of 256 experts per token) well below the PS5's memory bandwidth: q6_K at 210 GB/s, iq4_xs at 184.
 - **What stock llama.cpp did:**
@@ -260,10 +260,12 @@ Made on `potluck` at `cd0148a68`, next to changes 8 and 10 (separate branches); 
   | iq4_xs down | 24.27 us | 20.90 us |
   | q4_K / q5_K / iq3_s gate 512x2048 | 15.7 / 18.1 / 18.2 us | unchanged |
 
-  Qwen4 decode, PS5 host and two PS5 workers (host and workers on the same build), two pairs in reversed order, text byte-identical in all 4 prompts: decode gap median after a 1.1k prompt 18.90 / 18.92 ms to 18.62 / 18.60 ms (52.9 to 53.7 tok/s), after a 27.6k prompt 21.51 / 21.57 ms to 20.35 / 20.36 ms (46.4 to 49.1 tok/s). Prefill unchanged. The gain at 27.6k is larger than the sum of the kernel gains and is not explained yet.
-- **Pending:** 4 loads per arm (2 of 4 pairs done), QA run (20 questions, 10 tool calls), worker op tables at 27.6k (with the .114 throttle times per run), the production shape (CUDA host). The expert gate+up pair still takes two dispatches (about 30 us per stage left by microbenchmark).
+  Qwen4 decode, PS5 host and two PS5 workers (host and workers on the same build), two pairs in reversed order, text byte-identical in all 4 prompts: decode gap median after a 1.1k prompt 18.90 / 18.92 ms to 18.62 / 18.60 ms (52.9 to 53.7 tok/s), after a 27.6k prompt 21.51 / 21.57 ms to 20.35 / 20.36 ms (46.4 to 49.1 tok/s). Prefill unchanged. The gain at 27.6k is larger than in production because on a PS5 host the host's q6_K output layer also runs on Vulkan and takes the q6_K change; a CUDA host does not.
+- **Not taken:** the fused weighted expert sum (`MOE_DOWN_SUM`) keeps the default rows per workgroup (`91f8a6a8e`): there the fewer workgroups cost more than they save.
+- **Production shape and QA:** see the release `potluck-llama-v0.4.5` results under Measured results.
+- **Open:** the expert gate+up pair still takes two dispatches (about 30 us per stage left by microbenchmark).
 
-## 19. KV cells padded to 1024 instead of 256 (2026-12-11, branch `perf/kv-pad-1024`, not released yet)
+## 19. KV cells padded to 1024 instead of 256 (2026-12-11, `48b8a076d`, `78c84760c`, release `potluck-llama-v0.4.5`)
 
 - **What Potluck needed:** fewer graph rebuilds during decode. A rebuilt graph is sent whole to every RPC worker (77 to 143 ms per rebuild seen on Qwen4); with a reused graph the host sends only `GRAPH_RECOMPUTE` and the changed inputs.
 - **What stock llama.cpp did:** the cells a graph attends to (`n_kv`) are the used cells rounded up to a multiple of 256, so the graph changes shape, and is rebuilt, every 256 tokens of a conversation.
@@ -273,19 +275,33 @@ Made on `potluck` at `cd0148a68`, next to changes 8 and 10 (separate branches); 
 - **Tests:** potluck case `kv-pad-graph-reuse`: one worker behind the counting proxy, `-c 2048`; a 700-token decode sends no more `GRAPH_COMPUTE` than a 200-token one (with 256 it sends at least 2 more), and at least 690 `GRAPH_RECOMPUTE`.
 - **Checked:** `.github/potluck/test.sh --potluck-only` at `48b8a076d`: 21 of 21 passed; the same with the padding set back to 256: `kv-pad-graph-reuse` fails (4 whole graphs for 700 tokens against 2 for 200).
 - **Measured effect (n_kv padding alone, `48b8a076d`, before the k-pool part):** 2026-12-11, Qwen4 on a PS5 host and two PS5 workers, clocks pinned at 2230 MHz, 4 loads per arm, 600-token outputs. Mean decode time per token after a 31-token prompt 19.93 to 19.56 ms, after a 1.1k prompt 19.85 to 19.38 ms; medians unchanged. Rebuilds of about 120 ms each: 2 at every 256 tokens before, 1 after (the k-pool one, fixed in `78c84760c`).
-- **Pending:** the A/B of `78c84760c` (expected: no rebuild until 1024 tokens); release.
+- **Measured effect (with the k-pool part, `f67a1e028`, which also carries change 20):** same setup, 4 loads per arm against `48b8a076d`: mean decode time per token after a 31-token prompt 19.60 to 19.00 ms, after a 1.1k prompt 19.43 to 18.81 ms. The rebuild stalls at tokens 211 and 467 (31-token prompt) and 167 and 423 (1.1k prompt) are gone.
 
-## 20. Devices asked about a new graph at the same time (2026-12-11, branch `perf/kv-pad-1024`, not released yet)
+## 20. Devices asked about a new graph at the same time (2026-12-11, `f67a1e028`, release `potluck-llama-v0.4.5`)
 
 - **What Potluck needed:** shorter graph rebuilds. A Qwen4 rebuild on a PS5 host with two PS5 workers took about 130 ms, of it 49 ms for the two workers' `SUPPORTS_OP` answers (2.31 MiB request and about 22 ms of checking on each worker), asked one after the other.
 - **What the fork changed:** `llama_graph_preprocess` (the fork's per-device preprocessing of a freshly built graph, change 11's batched `SUPPORTS_OP`) calls every device on its own thread and waits for all. The RPC client already queues each endpoint's requests through its own dispatcher, and the answers go into per-device caches under their own locks.
 - **Expected effect:** about -25 ms per new graph shape with two RPC workers (the slower worker's time instead of the sum); new shapes come at the start of each request (prompt length) and, before change 19, every 256 tokens.
 - **Tests:** the potluck case `rpc-supports-op-batched` (unchanged) covers the batched answers.
-- **Pending:** test.sh, a trace of a rebuild, release.
+- **Checked:** `.github/potluck/test.sh` and the fork CI pass at `f67a1e028`. Measured only together with change 19's k-pool part (see there); no separate trace of a rebuild.
 
 ## Measured results
 
 These are measurements on the fork's authors' own cluster and network, not general benchmarks. Other hardware or networks will give different numbers.
+
+### Release `potluck-llama-v0.4.5` (changes 18 to 20) in production shape
+
+Test setup: 2026-12-11, Qwen4 split over a desktop host with a CUDA GPU and two PS5 workers (layer shares 0.40 / 0.40 / 0.20), host and workers on `f67a1e028`, 4 loads per arm, against the build Potluck served that day (the live column).
+
+| Decode tok/s | live | v0.4.5 |
+|---|---|---|
+| short prompts, no MTP | 50.8 | 57.9 to 58.5 |
+| after a 27.6k prompt, no MTP | 45.1 | 48.9 |
+| MTP (1 draft token), chat and code | | 62.9 to 63.6 |
+| MTP, tool calls and edits | | 70 to 72 |
+| MTP, after a 27.6k prompt | | 57.4 |
+
+QA on the same shape (20 questions over an 87 kB document, 10 tool calls): without MTP 20 of 20 and 10 of 10; with MTP (`--spec-type draft-mtp --spec-draft-n-max 1`) 20 of 20 and 10 of 10, every answer and tool call identical to the run without MTP, draft acceptance 1.00; no error or fallback lines in either host log.
 
 ### Parallel upload (change 1)
 
@@ -470,7 +486,7 @@ The former branches `ps5-parallel-upload-head` (`6cff7a968`), `ps5-loader-fixes`
 
 ## Builds and releases
 
-Release builds of `llama-server` and `rpc-server` are made by this repository's release workflow from `potluck-llama-v*` tags. `potluck-llama-v0.3.3` rebuilds the source of `potluck-llama-v0.3.0` (`81fc5e87f`, same llama build) with the CUDA programs also compiled for compute capability 7.5 (RTX 20 series); no code change. Change 6 is the source of `de949da2f` (Qwen4) with the same recipe; change 7 is the source of the merge commit `1493b6c36`, with the same recipe. The regression tests (see Tests) and the merge of upstream `f7c9e791e` (`3e914fdc2`) changed the source after it, so that recipe-only release was never cut: `potluck-llama-v0.4.0` builds its tagged commit, the fork on upstream `f7c9e791e` with the regression tests. `potluck-llama-v0.4.1` (`128216897`) adds changes 8, 9 and 10; `potluck-llama-v0.4.2` (`c961d0e7d`) adds change 11. Both tags were pushed on 2026-12-10 while snapshot.ubuntu.com was down: the v0.4.1 release run passed its tests and CUDA build, but its Vulkan build failed on the snapshot (HTTP 503), so no GitHub release was published for it. The programs Potluck runs were built on the OMEN from the same commits, with packages from the live Ubuntu archive. See [docs/potluck-builds.md](docs/potluck-builds.md) for what a release contains, how to cut one, how to verify a download and how Potluck consumes it.
+Release builds of `llama-server` and `rpc-server` are made by this repository's release workflow from `potluck-llama-v*` tags. `potluck-llama-v0.3.3` rebuilds the source of `potluck-llama-v0.3.0` (`81fc5e87f`, same llama build) with the CUDA programs also compiled for compute capability 7.5 (RTX 20 series); no code change. Change 6 is the source of `de949da2f` (Qwen4) with the same recipe; change 7 is the source of the merge commit `1493b6c36`, with the same recipe. The regression tests (see Tests) and the merge of upstream `f7c9e791e` (`3e914fdc2`) changed the source after it, so that recipe-only release was never cut: `potluck-llama-v0.4.0` builds its tagged commit, the fork on upstream `f7c9e791e` with the regression tests. `potluck-llama-v0.4.1` (`128216897`) adds changes 8, 9 and 10; `potluck-llama-v0.4.2` (`c961d0e7d`) adds change 11. `potluck-llama-v0.4.5` adds changes 18, 19 and 20 (code at `f67a1e028`). Both tags were pushed on 2026-12-10 while snapshot.ubuntu.com was down: the v0.4.1 release run passed its tests and CUDA build, but its Vulkan build failed on the snapshot (HTTP 503), so no GitHub release was published for it. The programs Potluck runs were built on the OMEN from the same commits, with packages from the live Ubuntu archive. See [docs/potluck-builds.md](docs/potluck-builds.md) for what a release contains, how to cut one, how to verify a download and how Potluck consumes it.
 
 ## Licence
 
