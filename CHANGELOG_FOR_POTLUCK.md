@@ -271,7 +271,9 @@ Made on `potluck` at `cd0148a68`, next to changes 8 and 10 (separate branches); 
 - **How Potluck uses it:** always; no setting.
 - **Compatibility:** host only; no RPC change.
 - **Tests:** potluck case `kv-pad-graph-reuse`: one worker behind the counting proxy, `-c 2048`; a 700-token decode sends no more `GRAPH_COMPUTE` than a 200-token one (with 256 it sends at least 2 more), and at least 690 `GRAPH_RECOMPUTE`.
-- **Pending:** `test.sh --potluck-only`; Qwen4 A/B with 4 loads per arm (gap histogram of a 600-token output: one long gap per 1024 tokens instead of per 256); release.
+- **Checked:** `.github/potluck/test.sh --potluck-only` at `48b8a076d`: 21 of 21 passed; the same with the padding set back to 256: `kv-pad-graph-reuse` fails (4 whole graphs for 700 tokens against 2 for 200).
+- **Measured effect (n_kv padding alone, `48b8a076d`, before the k-pool part):** 2026-12-11, Qwen4 on a PS5 host and two PS5 workers, clocks pinned at 2230 MHz, 4 loads per arm, 600-token outputs. Mean decode time per token after a 31-token prompt 19.93 to 19.56 ms, after a 1.1k prompt 19.85 to 19.38 ms; medians unchanged. Rebuilds of about 120 ms each: 2 at every 256 tokens before, 1 after (the k-pool one, fixed in `78c84760c`).
+- **Pending:** the A/B of `78c84760c` (expected: no rebuild until 1024 tokens); release.
 
 ## Measured results
 
