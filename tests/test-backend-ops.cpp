@@ -17870,6 +17870,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 
+    // potluck: MoE decode mat-vecs at the production shapes (Qwen 4 / Qwen3.6: 256 experts, 8 used, 2048 hidden,
+    // 512 expert FFN): gate alone, gate+up+swiglu, down with the weighted sum, and the dense q8_0 decode shapes
+    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ3_S }) {
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, true, 512, 1, 2048));
+        test_cases.emplace_back(new test_mul_mat_fusion(t, GGML_GLU_OP_SWIGLU, 1, 512, 2048, true, 256, 8, true, false, true, false, { 1, 1 }));
+    }
+    for (ggml_type t : { GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_XS }) {
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 2048, 1, 512));
+        test_cases.emplace_back(new test_moe_down_sum(t, 256, 8, 2048, 1, 512));
+    }
+    for (auto mk : std::vector<std::array<int64_t, 2>>{ {12288, 2048}, {8192, 2048}, {2048, 4096}, {8192, 256}, {260, 8192}, {2048, 512}, {512, 2048} }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk[0], 1, mk[1], { 1, 1 }, { 1, 1 }));
+    }
 
     return test_cases;
 }
