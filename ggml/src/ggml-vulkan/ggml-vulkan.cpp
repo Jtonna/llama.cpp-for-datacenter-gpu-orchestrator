@@ -6749,7 +6749,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
     return b_type == GGML_TYPE_F32 ? ctx->device->pipeline_dequant_mul_mat_vec_f32_f32[dmmv_wg][a_type][num_cols-1] : ctx->device->pipeline_dequant_mul_mat_vec_f16_f32[dmmv_wg][a_type][num_cols-1];
 }
 
-static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context * ctx, ggml_type a_type, ggml_type b_type, uint32_t m, uint32_t k) {
+static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context * ctx, ggml_type a_type, ggml_type b_type, uint32_t m, uint32_t k, bool sum_experts = false) {
     VK_LOG_DEBUG("ggml_vk_get_dequantize_mul_mat_vec_id()");
     GGML_ASSERT(b_type == GGML_TYPE_F32 || b_type == GGML_TYPE_Q8_1);
 
@@ -6835,7 +6835,9 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
         return ctx->device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[dmmv_wg][a_type];
     }
 
-    if (dmmv_wg == DMMV_WG_SIZE_SUBGROUP && k <= 512 /* 2 super-blocks */ && ctx->device->pipeline_dequant_mul_mat_vec_id_short_f32[dmmv_wg][a_type]) {
+    // not with the fused weighted expert sum: it runs one workgroup row for all experts (no per-expert grid
+    // dimension), so halving the workgroups costs more parallelism than it saves (q5_K +8 % measured in a Qwen4 graph)
+    if (dmmv_wg == DMMV_WG_SIZE_SUBGROUP && k <= 512 /* 2 super-blocks */ && !sum_experts && ctx->device->pipeline_dequant_mul_mat_vec_id_short_f32[dmmv_wg][a_type]) {
         return ctx->device->pipeline_dequant_mul_mat_vec_id_short_f32[dmmv_wg][a_type];
     }
     return ctx->device->pipeline_dequant_mul_mat_vec_id_f32[dmmv_wg][a_type];
@@ -9222,7 +9224,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 
     if (dmmv == nullptr) {
         // Fall back to f16 dequant mul mat
-        dmmv = ggml_vk_get_dequantize_mul_mat_vec_id(ctx, src0->type, src1->type, ne20, ne00);
+        dmmv = ggml_vk_get_dequantize_mul_mat_vec_id(ctx, src0->type, src1->type, ne20, ne00, (ctx->fused_mat_vec_post_flags & MAT_VEC_FUSION_FLAGS_SUM_EXPERTS) != 0);
         quantize_y = false;
     }
 
