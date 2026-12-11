@@ -275,6 +275,14 @@ Made on `potluck` at `cd0148a68`, next to changes 8 and 10 (separate branches); 
 - **Measured effect (n_kv padding alone, `48b8a076d`, before the k-pool part):** 2026-12-11, Qwen4 on a PS5 host and two PS5 workers, clocks pinned at 2230 MHz, 4 loads per arm, 600-token outputs. Mean decode time per token after a 31-token prompt 19.93 to 19.56 ms, after a 1.1k prompt 19.85 to 19.38 ms; medians unchanged. Rebuilds of about 120 ms each: 2 at every 256 tokens before, 1 after (the k-pool one, fixed in `78c84760c`).
 - **Pending:** the A/B of `78c84760c` (expected: no rebuild until 1024 tokens); release.
 
+## 20. Devices asked about a new graph at the same time (2026-12-11, branch `perf/kv-pad-1024`, not released yet)
+
+- **What Potluck needed:** shorter graph rebuilds. A Qwen4 rebuild on a PS5 host with two PS5 workers took about 130 ms, of it 49 ms for the two workers' `SUPPORTS_OP` answers (2.31 MiB request and about 22 ms of checking on each worker), asked one after the other.
+- **What the fork changed:** `llama_graph_preprocess` (the fork's per-device preprocessing of a freshly built graph, change 11's batched `SUPPORTS_OP`) calls every device on its own thread and waits for all. The RPC client already queues each endpoint's requests through its own dispatcher, and the answers go into per-device caches under their own locks.
+- **Expected effect:** about -25 ms per new graph shape with two RPC workers (the slower worker's time instead of the sum); new shapes come at the start of each request (prompt length) and, before change 19, every 256 tokens.
+- **Tests:** the potluck case `rpc-supports-op-batched` (unchanged) covers the batched answers.
+- **Pending:** test.sh, a trace of a rebuild, release.
+
 ## Measured results
 
 These are measurements on the fork's authors' own cluster and network, not general benchmarks. Other hardware or networks will give different numbers.

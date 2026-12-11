@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <thread>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -723,14 +724,27 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
 
 // let devices preprocess a freshly built graph before the scheduler splits it (e.g. RPC devices fetch the
 // supports_op answers for every node in one round trip instead of one blocking round trip per node)
+// potluck: the devices are asked at the same time, one thread each (an RPC device's answer is a network round trip plus
+// the worker's own check of every node, about 25 ms per PS5 for a Qwen4 graph; one after the other they added up)
 static void llama_graph_preprocess(const std::vector<ggml_backend_ptr> & backends, const ggml_cgraph * gf) {
+    std::vector<std::pair<ggml_backend_dev_graph_preprocess_t, ggml_backend_dev_t>> calls;
     for (const auto & backend : backends) {
         ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
         ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
         auto * graph_preprocess_fn = reg ? (ggml_backend_dev_graph_preprocess_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_graph_preprocess") : nullptr;
         if (graph_preprocess_fn) {
-            graph_preprocess_fn(dev, gf);
+            calls.emplace_back(graph_preprocess_fn, dev);
         }
+    }
+    std::vector<std::thread> threads;
+    for (size_t i = 1; i < calls.size(); ++i) {
+        threads.emplace_back(calls[i].first, calls[i].second, gf);
+    }
+    if (!calls.empty()) {
+        calls[0].first(calls[0].second, gf);
+    }
+    for (auto & t : threads) {
+        t.join();
     }
 }
 
