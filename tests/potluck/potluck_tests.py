@@ -36,6 +36,8 @@ HERE = Path(__file__).resolve().parent
 # these tests fail like a worker of the previous build would.
 CMD_ALLOC_BUFFER = 0
 CMD_SET_TENSOR = 6
+CMD_GRAPH_COMPUTE = 10
+CMD_GRAPH_RECOMPUTE = 16
 CMD_SET_TENSOR_HASH = 7
 CMD_HELLO = 14
 CMD_SET_TENSOR_2D = 18
@@ -927,6 +929,37 @@ def c_set_tensor_delta(h: Harness) -> None:
     # the same request: patches must carry fewer bytes than whole inputs (request headers not counted)
     print(f"tensor data bytes for one request: delta {sent_delta}, full {sent_full}")
     check(0 < sent_delta < sent_full, f"tensor data bytes for one request: delta {sent_delta}, full {sent_full}")
+
+
+@case("kv-pad-graph-reuse")
+def c_kv_pad_graph_reuse(h: Harness) -> None:
+    """KV padding of 1024 cells (LLAMA_KV_N_PAD): a decode that grows from 8 to about 700 cells sends the worker no more
+    whole graphs (GRAPH_COMPUTE) than one that stops at about 200 cells; with upstream's 256 the longer one sends at
+    least 2 more (at 256 and 512 cells). Every other decode step is a GRAPH_RECOMPUTE of the kept graph."""
+    w = h.worker(name="worker-pad")
+    x = h.proxy(w)
+    host = h.host([x.port], extra=["-c", "2048"], name="host-pad")
+    host.wait_ready()
+
+    def run(n: int) -> tuple[int, int, int]:
+        c0, r0 = x.count(CMD_GRAPH_COMPUTE), x.count(CMD_GRAPH_RECOMPUTE)
+        body = {"prompt": PROMPT, "n_predict": n, "temperature": 0, "seed": 42, "cache_prompt": False,
+                "ignore_eos": True, "return_tokens": True}
+        req = urllib.request.Request(f"http://127.0.0.1:{host.port}/completion", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=600) as r:
+            res = json.load(r)
+        got = len(res.get("tokens") or [])
+        return got, x.count(CMD_GRAPH_COMPUTE) - c0, x.count(CMD_GRAPH_RECOMPUTE) - r0
+
+    short = run(200)
+    long = run(700)
+    host.stop()
+    print(f"tokens, GRAPH_COMPUTE, GRAPH_RECOMPUTE: short {short}, long {long}")
+    check(short[0] == 200 and long[0] == 700, f"unexpected token counts: short {short[0]}, long {long[0]}")
+    check(long[1] <= short[1], f"the 700-token decode sent {long[1]} whole graphs, the 200-token one {short[1]}: "
+                               f"a graph was rebuilt when the used cells crossed 256 or 512")
+    check(long[2] >= 690, f"only {long[2]} GRAPH_RECOMPUTE requests in a 700-token decode")
 
 
 def run_fit(h: Harness, model: Path, args: list[str], name: str, env: dict[str, str] | None = None) -> str:

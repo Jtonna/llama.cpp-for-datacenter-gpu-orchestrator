@@ -261,7 +261,17 @@ Made on `potluck` at `cd0148a68`, next to changes 8 and 10 (separate branches); 
   | q4_K / q5_K / iq3_s gate 512x2048 | 15.7 / 18.1 / 18.2 us | unchanged |
 
   Qwen4 decode, PS5 host and two PS5 workers (host and workers on the same build), two pairs in reversed order, text byte-identical in all 4 prompts: decode gap median after a 1.1k prompt 18.90 / 18.92 ms to 18.62 / 18.60 ms (52.9 to 53.7 tok/s), after a 27.6k prompt 21.51 / 21.57 ms to 20.35 / 20.36 ms (46.4 to 49.1 tok/s). Prefill unchanged. The gain at 27.6k is larger than the sum of the kernel gains and is not explained yet.
-- **Open:** QA run (20 questions, 10 tool calls), worker op tables at depth, the production shape (CUDA host). The expert gate+up pair still takes two dispatches (about 30 us per stage left by microbenchmark).
+- **Pending:** 4 loads per arm (2 of 4 pairs done), QA run (20 questions, 10 tool calls), worker op tables at 27.6k (with the .114 throttle times per run), the production shape (CUDA host). The expert gate+up pair still takes two dispatches (about 30 us per stage left by microbenchmark).
+
+## 19. KV cells padded to 1024 instead of 256 (2026-12-11, branch `perf/kv-pad-1024`, not released yet)
+
+- **What Potluck needed:** fewer graph rebuilds during decode. A rebuilt graph is sent whole to every RPC worker (77 to 143 ms per rebuild seen on Qwen4); with a reused graph the host sends only `GRAPH_RECOMPUTE` and the changed inputs.
+- **What stock llama.cpp did:** the cells a graph attends to (`n_kv`) are the used cells rounded up to a multiple of 256, so the graph changes shape, and is rebuilt, every 256 tokens of a conversation.
+- **What the fork changed:** the multiple is 1024 (`LLAMA_KV_N_PAD` in `src/llama-kv-cache.h`, used by `get_n_kv` and `get_n_kv_slices`). The extra cells are masked with `-inf` as before, so the output is unchanged; on a top-k sparse layer the top-k mask is added to the cache mask, so a padded cell stays masked even if picked. Cost: each extra cell is read once per token per attention layer, at most 768 more cells (Qwen4: about 10.6 KiB per cell over its 10 attention layers, so at most about 8 MB per token across all devices, and nothing from 4096 cells on where the sparse gather takes over). Compute buffers are sized for the full context already, so memory does not change.
+- **How Potluck uses it:** always; no setting.
+- **Compatibility:** host only; no RPC change.
+- **Tests:** potluck case `kv-pad-graph-reuse`: one worker behind the counting proxy, `-c 2048`; a 700-token decode sends no more `GRAPH_COMPUTE` than a 200-token one (with 256 it sends at least 2 more), and at least 690 `GRAPH_RECOMPUTE`.
+- **Pending:** `test.sh --potluck-only`; Qwen4 A/B with 4 loads per arm (gap histogram of a 600-token output: one long gap per 1024 tokens instead of per 256); release.
 
 ## Measured results
 

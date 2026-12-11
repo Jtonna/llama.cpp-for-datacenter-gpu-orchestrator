@@ -17,6 +17,11 @@ struct llama_context;
 // llama_kv_cache
 //
 
+// potluck: n_kv (the cells a graph attends to) is rounded up to a multiple of this, so that decode reuses its graph until
+// the used cells cross the next multiple; the padded cells are masked with -inf. Upstream uses 256. A graph rebuild costs a
+// few ms locally and 100+ ms when the graph goes to RPC workers; the extra masked cells cost one KV read each per token.
+#define LLAMA_KV_N_PAD 1024u
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {
