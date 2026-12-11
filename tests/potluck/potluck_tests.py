@@ -962,6 +962,36 @@ def c_kv_pad_graph_reuse(h: Harness) -> None:
     check(long[2] >= 690, f"only {long[2]} GRAPH_RECOMPUTE requests in a 700-token decode")
 
 
+@case("spec-sampler-clone")
+def c_spec_sampler_clone(h: Harness) -> None:
+    """Speculative decoding with a 1-token draft (the model drafts for itself) clones the slot sampler only when a
+    rejected draft restores a checkpoint. At temperature 0 the tokens equal the reference run; at temperature 1 with
+    a fixed seed two runs give the same tokens and the full count."""
+    ref = reference(h)["output"]["tokens"]
+    w = h.worker(name="worker-spec")
+    host = h.host([w.port], extra=["-md", str(h.model), "-ngld", "99", "--spec-type", "draft-simple",
+                                   "--spec-draft-n-max", "1"], name="host-spec")
+    host.wait_ready()
+
+    def run(temp: float, n: int) -> list[int]:
+        body = {"prompt": PROMPT, "n_predict": n, "temperature": temp, "top_k": 20, "seed": 42, "cache_prompt": False,
+                "ignore_eos": True, "return_tokens": True}
+        req = urllib.request.Request(f"http://127.0.0.1:{host.port}/completion", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=300) as r:
+            return json.load(r).get("tokens") or []
+
+    greedy = run(0, N_PREDICT)
+    hot1 = run(1.0, 64)
+    hot2 = run(1.0, 64)
+    log = host.proc.text()
+    host.stop()
+    print("greedy:", greedy, "hot:", hot1)
+    check("draft tokens" in log, "no speculative verify step in the host log")
+    check(greedy == ref, f"speculative tokens at temperature 0 differ from the reference: {greedy} vs {ref}")
+    check(len(hot1) == 64 and hot1 == hot2, f"temperature 1, seed 42: {len(hot1)} tokens, runs equal: {hot1 == hot2}")
+
+
 def run_fit(h: Harness, model: Path, args: list[str], name: str, env: dict[str, str] | None = None) -> str:
     """Runs llama-fit-params --fit off with the given arguments and returns its stdout; stderr goes to a log."""
     check(h.fit_bin is not None, "--fit-params was not given")

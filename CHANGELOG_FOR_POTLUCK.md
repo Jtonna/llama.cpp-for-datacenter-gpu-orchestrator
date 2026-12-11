@@ -283,6 +283,16 @@ Made on `potluck` at `cd0148a68`, next to changes 8 and 10 (separate branches); 
 - **Tests:** the potluck case `rpc-supports-op-batched` (unchanged) covers the batched answers.
 - **Pending:** test.sh, a trace of a rebuild, release.
 
+## 21. Speculative verify clones the sampler only when it can restore it (2026-12-11, branch `perf/mtp-host-sampling`, not released yet)
+
+- **What Potluck needed:** a shorter host step for MTP decoding. On Qwen4 with a 1-token MTP draft (desktop CUDA host, two PS5 workers, `f67a1e028`), sampling and accepting the 2 verified tokens took 2.46 ms per step, against about 0.4 ms for one token without a draft.
+- **What stock llama.cpp did:** `server-context.cpp` clones the whole slot sampler (`common_sampler_clone`, including the full-vocabulary candidate buffer) before every verify, so that a rejected draft can restore it. The clone is used only on the checkpoint path (`use_ckpt_tgt`), which a target with recurrent snapshots takes only for drafts longer than `n_rs_seq`; a 1-token draft never takes it.
+- **What the fork changed:** `use_ckpt_tgt` is computed before the verify (it depends only on the draft size and the context's sequence-removal type), and the clone is made only when it is true. Output does not change: the restore path still has its copy.
+- **How Potluck uses it:** always; no setting.
+- **Compatibility:** host only; no RPC change.
+- **Tests:** potluck case `spec-sampler-clone`: the model drafts for itself (`-md`, `draft-simple`, 1-token draft) through one worker; at temperature 0 the tokens equal the reference run; at temperature 1, top-k 20, seed 42, two 64-token runs give the same tokens.
+- **Pending:** test.sh, the measured effect (traced MTP step, segment "sample + accept"), release.
+
 ## Measured results
 
 These are measurements on the fork's authors' own cluster and network, not general benchmarks. Other hardware or networks will give different numbers.
@@ -450,6 +460,7 @@ Regression tests for the fork's own changes, so that an upstream sync that break
 | `set-tensor-delta` | Change 11: with `GGML_RPC_DELTA_MIN_SIZE=0`, every graph input goes as `SET_TENSOR_DELTA`, across prompts of other lengths; patches sent, output identical; with a 64-byte cap (`GGML_RPC_DELTA_MAX_BYTES`) `BASE_DROP` is sent and the output is identical; one request sends fewer tensor data bytes than with `GGML_RPC_NO_DELTA=1`, which sends no delta |
 | `rpc-supports-op-batched` | Change 10: through the proxy, prompts of five new lengths each send at most 2 `SUPPORTS_OP` requests (one batched request per new graph), a length seen before sends none; output identical afterwards. Without the change the same prompts send one request per queried node |
 | `fit-print-json` | Change 12: `llama-fit-params --fit-print json` prints one JSON object (schema `potluck-fit/1`); on a generated gemma4 model `model_mapped_lazy` equals its `per_layer_token_embd` with `--lazy-mode on` and is 0 with `off`, same host total; with one RPC worker one device row (`RPC`, `gpu`) that matches the text form within one MiB |
+| `spec-sampler-clone` | Change 21: speculative decoding with a 1-token self-draft through one worker: tokens at temperature 0 identical to the local run; at temperature 1 with a fixed seed two runs identical |
 | `known-gap-unreachable-worker-loads-locally` | Records the known gap below |
 
 How to run, after every upstream sync: `.github/potluck/test.sh --potluck-only <out-dir>` (Docker, no GPU; builds only `llama-server`, `ggml-rpc-server` and the test library, then runs these cases), or in an existing build with `-DGGML_RPC=ON`, tests, tools and the server (Linux) `ctest -L potluck` (about 15 s; needs `python3` with `numpy`). The whole suite: `.github/potluck/test.sh <out-dir>`. `POTLUCK_TEST_MODEL=/path/model.gguf` runs the cases with a real model instead of the generated one, slower and with more memory.
