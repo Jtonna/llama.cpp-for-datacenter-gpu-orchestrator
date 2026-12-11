@@ -43,6 +43,9 @@ CMD_SET_TENSOR_FILE = 24
 CMD_SUPPORTS_OP = 23
 CMD_FILE_IDENTITY = 25
 CMD_SET_TENSOR_DELTA = 26
+CMD_SET_TENSOR_F16 = 27
+CMD_GET_TENSOR_F16 = 28
+CMD_GET_TENSOR = 8
 TENSOR_DATA_CMDS = {CMD_SET_TENSOR, CMD_SET_TENSOR_HASH, CMD_SET_TENSOR_2D, CMD_SET_TENSOR_DELTA}
 RPC_CONN_CAPS_SIZE = 24
 # rpc_tensor.name: offset and size inside the packed struct (GGML_MAX_SRC 10, GGML_MAX_OP_PARAMS 64, GGML_MAX_NAME 64);
@@ -212,7 +215,10 @@ class Harness:
         if endpoints:
             argv += ["--rpc", ",".join(f"127.0.0.1:{p}" for p in endpoints), "-ts", ",".join("1" for _ in endpoints)]
         argv += extra or []
-        full_env = dict(env or {})
+        # the cases compare with the local run bit for bit, so activations cross the connections as f32
+        # unless a case turns the f16 wire on (GGML_RPC_NO_F16=0)
+        full_env = {"GGML_RPC_NO_F16": "1"}
+        full_env.update(env or {})
         if preload:
             full_env["LD_PRELOAD"] = preload
         proc = Proc(name, argv, self.logpath(name), full_env)
@@ -874,6 +880,75 @@ def c_supports_op_batched(h: Harness) -> None:
     print("SUPPORTS_OP requests per prompt (length, requests):", deltas)
     out = host.complete()
     check(out == ref, f"output differs from the local reference after the new shapes\n  got: {out['tokens']}\n  ref: {ref['tokens']}")
+
+
+def f16_close(out: dict, ref: dict, what: str) -> None:
+    """The f16 wire rounds activations: the same tokens, and each chosen token's log-probability within 0.05."""
+    check(out["tokens"] == ref["tokens"], f"{what}: tokens differ from the local reference\n  got: {out['tokens']}\n  ref: {ref['tokens']}")
+    for i, (a, b) in enumerate(zip(out["probs"] or [], ref["probs"] or [])):
+        la, lb = a.get("logprob"), b.get("logprob")
+        if la is None or lb is None:
+            continue
+        check(abs(la - lb) < 0.05, f"{what}: token {i} logprob {la} against {lb} in the local reference")
+
+
+@case("tensor-f16")
+def c_tensor_f16(h: Harness) -> None:
+    """Activations between devices cross a connection as f16 (RPC_CMD_SET_TENSOR_F16 / RPC_CMD_GET_TENSOR_F16) when
+    the worker advertises the capability. Checked: the f16 commands are used and the output keeps the local run's
+    tokens; with workers that do not advertise it nothing is sent as f16 and the output is bit-identical; a mixed
+    pair works; a worker that refuses every f16 read (GGML_RPC_F16_LIMIT) is read as f32 instead; the host switch
+    GGML_RPC_NO_F16=1 sends no f16 command."""
+    ref = reference(h)
+    on = {"GGML_RPC_NO_F16": "0"}
+
+    def run(workers, env, name):
+        proxies = [h.proxy(w) for w in workers]
+        host = h.host([x.port for x in proxies], env=env, name=name)
+        host.wait_ready()
+        out = host.complete()
+        for n in (5, 23):
+            o = host.complete([1] + [300 + i for i in range(n - 1)], n_predict=4)
+            check(o["tokens"] and len(o["tokens"]) == 4, f"{name}: prompt of {n} tokens: unexpected output {o}")
+        again = host.complete()
+        host.stop()
+        check(again == out, f"{name}: the same request gave another output after other prompts")
+        sets = [x.count(CMD_SET_TENSOR_F16) for x in proxies]
+        gets = [x.count(CMD_GET_TENSOR_F16) for x in proxies]
+        plain = [x.count(CMD_GET_TENSOR) for x in proxies]
+        print(f"{name}: SET_TENSOR_F16 {sets}, GET_TENSOR_F16 {gets}, GET_TENSOR {plain}")
+        return out, sets, gets, plain
+
+    # both workers advertise the capability
+    capable = [h.worker(name=f"f16-worker{i}") for i in range(2)]
+    out, sets, gets, plain = run(capable, on, "host-f16")
+    f16_close(out, ref, "f16 wire")
+    check(sum(sets) > N_PREDICT and sum(gets) > N_PREDICT, f"f16 commands not used: SET {sets}, GET {gets}")
+
+    # the host switch
+    out, sets, gets, plain = run(capable, {"GGML_RPC_NO_F16": "1"}, "host-f16-off")
+    check(out == ref, f"GGML_RPC_NO_F16=1 on the host: output differs from the local reference")
+    check(sum(sets) == 0 and sum(gets) == 0, f"GGML_RPC_NO_F16=1 on the host still sent f16 commands: SET {sets}, GET {gets}")
+
+    # a worker that reads back nothing as f16: every f16 read is refused and repeated as f32
+    refusing = [h.worker(env={"GGML_RPC_F16_LIMIT": "0"}, name=f"f16-refusing{i}") for i in range(2)]
+    out, sets, gets, plain = run(refusing, on, "host-f16-refused")
+    f16_close(out, ref, "refused f16 reads")
+    check(sum(gets) > N_PREDICT and sum(plain) >= sum(gets), f"refused f16 reads were not repeated as f32: GET_TENSOR_F16 {gets}, GET_TENSOR {plain}")
+
+    # workers without the capability: the plain commands, bit-identical output
+    old = [h.worker(env={"GGML_RPC_NO_F16": "1"}, name=f"f16-old{i}") for i in range(2)]
+    out, sets, gets, plain = run(old, on, "host-f16-old-workers")
+    check(out == ref, f"workers without the capability: output differs from the local reference")
+    check(sum(sets) == 0 and sum(gets) == 0, f"f16 commands sent to workers that do not advertise them: SET {sets}, GET {gets}")
+
+    # one of each, in both orders
+    for name, pair in (("host-f16-mixed-a", [capable[0], old[0]]), ("host-f16-mixed-b", [old[1], capable[1]])):
+        out, sets, gets, plain = run(pair, on, name)
+        f16_close(out, ref, name)
+        i_old = 1 if name.endswith("a") else 0
+        check(sets[i_old] == 0 and gets[i_old] == 0, f"{name}: f16 commands sent to the worker without the capability: SET {sets}, GET {gets}")
+        check(sets[1 - i_old] + gets[1 - i_old] > 0, f"{name}: no f16 command to the capable worker: SET {sets}, GET {gets}")
 
 
 @case("set-tensor-delta")
