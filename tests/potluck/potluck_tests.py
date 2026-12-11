@@ -987,7 +987,7 @@ def c_spec_sampler_clone(h: Harness) -> None:
     log = host.proc.text()
     host.stop()
     print("greedy:", greedy, "hot:", hot1)
-    check("draft tokens" in log, "no speculative verify step in the host log")
+    check("draft acceptance =" in log, "no speculative decoding (draft acceptance) in the host log")
     check(greedy == ref, f"speculative tokens at temperature 0 differ from the reference: {greedy} vs {ref}")
     check(len(hot1) == 64 and hot1 == hot2, f"temperature 1, seed 42: {len(hot1)} tokens, runs equal: {hot1 == hot2}")
 
