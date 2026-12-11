@@ -285,9 +285,57 @@ Made on `potluck` at `cd0148a68`, next to changes 8 and 10 (separate branches); 
 - **Tests:** the potluck case `rpc-supports-op-batched` (unchanged) covers the batched answers.
 - **Checked:** `.github/potluck/test.sh` and the fork CI pass at `f67a1e028`. Measured only together with change 19's k-pool part (see there); no separate trace of a rebuild.
 
+## 21. Legacy-quant mat-vecs on AMD without integer dot: B loaded once, q8_0 two rows per workgroup from 2 columns (2026-12-11, `ee2039030`, `916b176ed`, release `potluck-llama-v0.4.6`)
+
+- **What Potluck needed:** a faster MTP verify step on the consoles. With MTP (one draft token) every decode step multiplies the weights by 2 columns, and the Qwen4 workers' q8_0 dense mat-vecs at 2 columns took 3.01 ms per verify graph per PS5 (perf logger), against 1.5x the 1-column time expected from the extra arithmetic alone.
+- **What stock llama.cpp did:** without integer dot products (the PS5's RDNA GPU has none) B stays f32, and the `K_PER_ITER` 8 path of the legacy-quant mat-vec fetched each column's B values again for every row of the workgroup. At 2 columns or more the kernel is bound by these B loads, not by the weights.
+- **What the fork changed:**
+  - The mat-vec of legacy quants loads B once per workgroup row block and reuses it for every row (`ee2039030`), so more rows per workgroup cut B traffic instead of repeating it.
+  - q8_0 takes 2 rows per workgroup from 2 columns on, on AMD devices other than GCN (`916b176ed`); 1 column keeps 1 row (2 rows cost 1-2% there). A choice by device capability; no setting.
+- **How Potluck uses it:** always on the consoles, once a release carries it; no setting. The gain is on the MTP verify path; without MTP the change is neutral to slightly positive.
+- **Compatibility:** Vulkan backend only. No wire or file format change.
+- **Tests:** `test-backend-ops` perf cases for q8_0/bf16/f32 dense decode shapes at 1, 2 and 4 columns and MUL_MAT_ID at 2 and 4. On a PS5 (RADV GFX1013) the `MUL_MAT` eval suite passes 502 of 502 at 1, 2 and 4 rows per workgroup.
+- **Measured effect:** 2026-12-11, PS5 GPU clock pinned at 2230 MHz, `test-backend-ops perf`, q8_0, us per op at 1 / 2 / 4 columns, 1 row to 2 rows per workgroup:
+
+  | Shape | 1 row | 2 rows |
+  |---|---|---|
+  | 12288x2048 | 70.2 / 85.8 / 147.0 | 71.1 / 75.1 / 99.1 |
+  | 8192x2048 | 47.3 / 56.7 / 98.1 | 48.3 / 50.8 / 66.5 |
+  | 2048x4096 | 27.5 / 31.1 / 50.7 | 27.3 / 29.3 / 34.7 |
+
+  Production shape: see the release `potluck-llama-v0.4.6` results under Measured results.
+
+## 22. Fused mat-vec chains for a few result vectors (MTP verify batch) (2026-12-11, `49df9964a`, release `potluck-llama-v0.4.6`)
+
+- **What Potluck needed:** the same fused decode ops at 2 columns as at 1. The fused chains of change 13 (scale+silu, gate+add, dense GLU, MUL_MAT_ID with its weight multiply, and the MoE weighted sum) only fused for one token, so a 2-token MTP verify step ran them as separate SCALE, SILU, SIGMOID, MUL, ADD and GLU dispatches (about +0.38 ms per step on a PS5 worker).
+- **What the fork changed:** the chains fuse up to `mul_mat_vec_max_cols` columns. The post-op takes the result column (one gate per column; the silu output is `[post_rows, n]`); the MUL_MAT_ID scale and sum weights are indexed by slot + token * n_used; `ggml_vk_mul_mat_is_plain_mat_vec` accepts several columns and the MoE sum views may be `[rows, n_tokens]`. The perf logger names the MUL_MAT_ID vec path correctly at 2 to 8 tokens.
+- **How Potluck uses it:** always on the consoles with MTP; no setting.
+- **Compatibility:** Vulkan backend only. No wire or file format change.
+- **Tests:** eval cases at 2 tokens for each chain. On a PS5: GLU 70, ID_GLU 56, GATE_ADD 70, SCALE_SILU 42, MOE_DOWN_SUM 60, ID_FUSION 14, FUSION 1958, MUL_MAT_ID 1530, MUL_MAT 2934, all passing. Perf cases for the chains at 1 and 2 tokens at the production shapes (`e8274659b`).
+- **Measured effect:** 2026-12-11, one PS5, clock pinned, fused against `GGML_VK_DISABLE_FUSION`, perf logger average per 1000 graphs, 3 rounds: at 2 tokens the MoE weighted sum saves 2.8 us (q5_K) / 2.5 us (q6_K), gate+add 2.5 us, scale+silu 4.9 us; dense and expert GLU within noise. End to end it was checked only as "not slower" (see Measured results); the expected gain is about 0.15 ms per token.
+
 ## Measured results
 
 These are measurements on the fork's authors' own cluster and network, not general benchmarks. Other hardware or networks will give different numbers.
+
+### Release `potluck-llama-v0.4.6` (changes 21 and 22) in production shape
+
+Test setup: 2026-12-11, Qwen4 at 128k split over a desktop host with a CUDA GPU (`f67a1e028`, CUDA code identical to v0.4.6) and two PS5 workers (layer shares 0.40 / 0.40 / 0.20), temperature 1.0, top-k 20, MTP with 1 draft token. Only the workers' build changes.
+
+| Decode ms per token (median) | v0.4.5 workers | change 21 workers | v0.4.6 workers |
+|---|---|---|---|
+| chat, 128 tokens | 15.56 | 15.29 | 15.36 |
+| code, 1k prompt | 15.68 | 15.36 | 15.07 |
+| chat, 24 tokens | 15.48 | 15.44 | 15.32 |
+| edit | 14.01 | 13.65 | 13.35 |
+| tool call | 15.14 | 14.87 | 14.48 |
+| after a 27.6k prompt | 18.88 | 18.82 | 16.84 |
+
+- The first two columns are one session, medians of 4 loads each. The v0.4.6 column is a later session, medians of loads 2-4, after the consoles had been restarted onto `kho=off`; a v0.4.5 load in that later session measured equal or slower than in the first, so the later session was not a faster cluster. Most of the 27.6k gain in the v0.4.6 column is one KV-padding pause fewer in that run, not the chains.
+- Without MTP (1 load each): change 21 decode equal or 1 to 4% faster than v0.4.5; prefill equal at 1.1k, 0.7k and 27.6k.
+- Perf logger, change 21: q8_0 `MUL_MAT_VEC` at 2 columns 3.01 to 2.80 ms per verify graph (-7%) on each PS5. Draft acceptance identical in all arms.
+
+QA on v0.4.6 workers (`e8274659b`, v0.4.5 CUDA host, same split): without MTP 20 of 20 and 10 of 10; with MTP 20 of 20 and 10 of 10; tool calls identical between the two, one answer worded differently (both correct); no error or fallback lines in either host log.
 
 ### Release `potluck-llama-v0.4.5` (changes 18 to 20) in production shape
 
@@ -486,7 +534,7 @@ The former branches `ps5-parallel-upload-head` (`6cff7a968`), `ps5-loader-fixes`
 
 ## Builds and releases
 
-Release builds of `llama-server` and `rpc-server` are made by this repository's release workflow from `potluck-llama-v*` tags. `potluck-llama-v0.3.3` rebuilds the source of `potluck-llama-v0.3.0` (`81fc5e87f`, same llama build) with the CUDA programs also compiled for compute capability 7.5 (RTX 20 series); no code change. Change 6 is the source of `de949da2f` (Qwen4) with the same recipe; change 7 is the source of the merge commit `1493b6c36`, with the same recipe. The regression tests (see Tests) and the merge of upstream `f7c9e791e` (`3e914fdc2`) changed the source after it, so that recipe-only release was never cut: `potluck-llama-v0.4.0` builds its tagged commit, the fork on upstream `f7c9e791e` with the regression tests. `potluck-llama-v0.4.1` (`128216897`) adds changes 8, 9 and 10; `potluck-llama-v0.4.2` (`c961d0e7d`) adds change 11. `potluck-llama-v0.4.5` adds changes 18, 19 and 20 (code at `f67a1e028`). Both tags were pushed on 2026-12-10 while snapshot.ubuntu.com was down: the v0.4.1 release run passed its tests and CUDA build, but its Vulkan build failed on the snapshot (HTTP 503), so no GitHub release was published for it. The programs Potluck runs were built on the OMEN from the same commits, with packages from the live Ubuntu archive. See [docs/potluck-builds.md](docs/potluck-builds.md) for what a release contains, how to cut one, how to verify a download and how Potluck consumes it.
+Release builds of `llama-server` and `rpc-server` are made by this repository's release workflow from `potluck-llama-v*` tags. `potluck-llama-v0.3.3` rebuilds the source of `potluck-llama-v0.3.0` (`81fc5e87f`, same llama build) with the CUDA programs also compiled for compute capability 7.5 (RTX 20 series); no code change. Change 6 is the source of `de949da2f` (Qwen4) with the same recipe; change 7 is the source of the merge commit `1493b6c36`, with the same recipe. The regression tests (see Tests) and the merge of upstream `f7c9e791e` (`3e914fdc2`) changed the source after it, so that recipe-only release was never cut: `potluck-llama-v0.4.0` builds its tagged commit, the fork on upstream `f7c9e791e` with the regression tests. `potluck-llama-v0.4.1` (`128216897`) adds changes 8, 9 and 10; `potluck-llama-v0.4.2` (`c961d0e7d`) adds change 11. `potluck-llama-v0.4.5` adds changes 18, 19 and 20 (code at `f67a1e028`). `potluck-llama-v0.4.6` adds changes 21 and 22 (code at `e8274659b`). Both tags were pushed on 2026-12-10 while snapshot.ubuntu.com was down: the v0.4.1 release run passed its tests and CUDA build, but its Vulkan build failed on the snapshot (HTTP 503), so no GitHub release was published for it. The programs Potluck runs were built on the OMEN from the same commits, with packages from the live Ubuntu archive. See [docs/potluck-builds.md](docs/potluck-builds.md) for what a release contains, how to cut one, how to verify a download and how Potluck consumes it.
 
 ## Licence
 
