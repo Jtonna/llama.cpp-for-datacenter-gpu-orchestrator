@@ -3561,6 +3561,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         rm_stdq = 2;
         rm_stdq_int = 2;
     }
+    // DEV ONLY (not for release): row sweep for the batch-2 mat-vec microbench
+    if (const char * e = getenv("GGML_VK_DEV_RM_STDQ")) {
+        rm_stdq = std::max(1, atoi(e));
+    }
     const bool is_rdna3_or_4 = device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
     // RDNA3/4 and NVIDIA except pre-Turing: use 4 rows for MUL_MAT_ID MMVQ.
     auto const &rm_id = [&](uint32_t rows) {
