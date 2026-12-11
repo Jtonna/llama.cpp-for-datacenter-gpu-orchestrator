@@ -17914,6 +17914,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 248320, 1, 2048, { 1, 1 }, { 1, 1 })); // output
+    // the fused chains at the production shapes, 1 and 2 tokens (run with GGML_VK_DISABLE_FUSION to see them unfused)
+    for (int64_t n : { 1, 2 }) {
+        for (ggml_type t : { GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+            test_cases.emplace_back(new test_moe_down_sum(t, 256, 8, 2048, n, 512));
+        }
+        test_cases.emplace_back(new test_mul_mat_glu(GGML_TYPE_Q4_K, true, 256, 8, 512, n, 2048, false));
+        test_cases.emplace_back(new test_mul_mat_glu(GGML_TYPE_Q8_0, false, 1, 1, 512, n, 2048, false));
+        test_cases.emplace_back(new test_mul_mat_gate_add(GGML_TYPE_Q8_0, 2048, n, 512, true));
+        test_cases.emplace_back(new test_mul_mat_scale_silu(GGML_TYPE_Q8_0, 260, 256, 8192, n, 0.25f));
+    }
 
     return test_cases;
 }
