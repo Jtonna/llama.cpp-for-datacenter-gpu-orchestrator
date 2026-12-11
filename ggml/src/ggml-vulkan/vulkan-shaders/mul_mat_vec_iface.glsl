@@ -2,6 +2,7 @@
 
 #define MAT_VEC_FUSION_FLAGS_BIAS0 0x1
 #define MAT_VEC_FUSION_FLAGS_BIAS1 0x2
+// _SCALE0/_SCALE1 (id): multiply by data_fuse0/1[slot + token * n_expert_used]
 #define MAT_VEC_FUSION_FLAGS_SCALE0 0x4
 #define MAT_VEC_FUSION_FLAGS_SCALE1 0x8
 // weight scale in data_fuse0; _VEC: per-output (dense) / per-expert (id), else scalar;
@@ -12,15 +13,15 @@
 // result post ops, applied last (see mmv_post in mul_mat_vec_base.glsl)
 // _POST_SCALE (dense only): multiply by p.post_scale
 // _GLU_GATE / _GLU_UP: the result is the gate / up half of a split swiglu, the other half is in data_fuse0
-// _SILU_OUT (dense only): also write silu(result) of the first p.post_rows rows to data_fuse1
+// _SILU_OUT (dense only): also write silu(result) of the first p.post_rows rows to data_fuse1 ([post_rows, n] for n result vectors)
 #define MAT_VEC_FUSION_FLAGS_POST_SCALE 0x80
 #define MAT_VEC_FUSION_FLAGS_GLU_GATE 0x100
 #define MAT_VEC_FUSION_FLAGS_GLU_UP 0x200
 #define MAT_VEC_FUSION_FLAGS_SILU_OUT 0x400
 // _SUM_EXPERTS (id only): one workgroup computes a row for every expert slot and stores the sum of the results,
-// each weighted by data_fuse0[slot]; the result is [rows] per token instead of [rows, n_expert_used]
+// each weighted by data_fuse0[slot + token * n_expert_used]; the result is [rows] per token instead of [rows, n_expert_used]
 #define MAT_VEC_FUSION_FLAGS_SUM_EXPERTS 0x800
-// _POST_SIGMUL (dense only): multiply by sigmoid(data_fuse0[0]); _POST_ADD (dense only): then add data_fuse1
+// _POST_SIGMUL (dense only): multiply by sigmoid(data_fuse0[col]), one gate per result vector; _POST_ADD (dense only): then add data_fuse1
 #define MAT_VEC_FUSION_FLAGS_POST_SIGMUL 0x1000
 #define MAT_VEC_FUSION_FLAGS_POST_ADD 0x2000
 
