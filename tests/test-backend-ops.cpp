@@ -1723,9 +1723,20 @@ struct test_case {
             n_runs = (int)std::min<int64_t>(ggml_graph_size(gf) - ggml_graph_n_nodes(gf), target_size / op_size(out)) + 1;
         }
 
+        if (run_whole_graph()) {
+            // a fused chain: repeat the whole graph, so us/run is one pass of the chain (fused or not)
+            const int n0 = ggml_graph_n_nodes(gf);
+            n_runs = std::max(1, std::min(100, (ggml_graph_size(gf) - n0) / n0 + 1));
+            for (int r = 1; r < n_runs; r++) {
+                for (int i = 0; i < n0; i++) {
+                    ggml_graph_add_node(gf, ggml_graph_node(gf, i));
+                }
+            }
+        } else {
         // duplicate the op
         for (int i = 1; i < n_runs; i++) {
             ggml_graph_add_node(gf, out);
+        }
         }
 
         // calculate memory
