@@ -17883,6 +17883,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (auto mk : std::vector<std::array<int64_t, 2>>{ {12288, 2048}, {8192, 2048}, {2048, 4096}, {8192, 256}, {260, 8192}, {2048, 512}, {512, 2048} }) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk[0], 1, mk[1], { 1, 1 }, { 1, 1 }));
     }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 248320, 1, 2048, { 1, 1 }, { 1, 1 })); // output
 
     return test_cases;
 }
