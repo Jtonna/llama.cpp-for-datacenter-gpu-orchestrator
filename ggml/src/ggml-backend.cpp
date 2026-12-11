@@ -20,6 +20,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <cmath>
+#include <map>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -2224,12 +2227,73 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 }
 
 // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
+// GGML_SCHED_COPY_STATS=1: value range of every computed f32 tensor the scheduler copies between backends
+// (the activations that cross a device boundary), by tensor name. Costs one extra read of each tensor.
+// Printed at exit: copies, elements, max |x|, elements above the f16 range (65504) and above 1e4, non-finite elements.
+struct ggml_sched_copy_stat {
+    int64_t n_copies = 0;
+    int64_t n_elems  = 0;
+    int64_t n_over_f16 = 0;
+    int64_t n_over_1e4 = 0;
+    int64_t n_nonfinite = 0;
+    double  max_abs = 0.0;
+    double  sum_abs = 0.0;
+    int64_t dims[2] = {0, 0};
+};
+static std::map<std::string, ggml_sched_copy_stat> & ggml_sched_copy_stats_map() {
+    static std::map<std::string, ggml_sched_copy_stat> m;
+    return m;
+}
+static void ggml_sched_copy_stats_print() {
+    for (const auto & [name, st] : ggml_sched_copy_stats_map()) {
+        fprintf(stderr, "sched_copy_stats: %-40s copies %6lld shape [%lld, %lld] elems %12lld max_abs %14.4f mean_abs %10.4f over_f16 %lld over_1e4 %lld nonfinite %lld\n",
+                name.c_str(), (long long) st.n_copies, (long long) st.dims[0], (long long) st.dims[1], (long long) st.n_elems, st.max_abs,
+                st.n_elems ? st.sum_abs / st.n_elems : 0.0, (long long) st.n_over_f16, (long long) st.n_over_1e4, (long long) st.n_nonfinite);
+    }
+}
+static void ggml_sched_copy_stats_add(ggml_backend_t input_backend, const struct ggml_tensor * input, const char * dst_name) {
+    static const bool enabled = getenv("GGML_SCHED_COPY_STATS") != nullptr;
+    if (!enabled || input->type != GGML_TYPE_F32 || (input->flags & GGML_TENSOR_FLAG_INPUT) || ggml_nbytes(input) == 0) {
+        return;
+    }
+    static bool registered = false;
+    if (!registered) {
+        registered = true;
+        ggml_sched_copy_stats_map(); // constructed before the handler is registered, so it is still alive when the handler runs
+        atexit(ggml_sched_copy_stats_print);
+    }
+    ggml_backend_synchronize(input_backend);
+    std::vector<float> data(ggml_nbytes(input) / sizeof(float)); // a strided view spans more than its own elements
+    ggml_backend_tensor_get(input, data.data(), 0, ggml_nbytes(input));
+    // layer numbers stay in the name; the destination device is added so each boundary has its own row
+    auto & st = ggml_sched_copy_stats_map()[std::string(input->name) + " -> " + dst_name];
+    st.n_copies++;
+    st.n_elems += (int64_t) data.size();
+    st.dims[0] = input->ne[0];
+    st.dims[1] = input->ne[1];
+    for (float v : data) {
+        if (!std::isfinite(v)) {
+            st.n_nonfinite++;
+            continue;
+        }
+        const double a = std::fabs((double) v);
+        st.sum_abs += a;
+        if (a > st.max_abs)  st.max_abs = a;
+        if (a > 65504.0)     st.n_over_f16++;
+        if (a > 1e4)         st.n_over_1e4++;
+    }
+}
+
 static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
     struct ggml_tensor * input = split->inputs[input_id].tensor;
     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
     struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, input_id);
+
+    if (!ggml_backend_sched_is_host_weight(input)) {
+        ggml_sched_copy_stats_add(input_backend, input, ggml_backend_name(split_backend));
+    }
 
     // read before the previous split, wait for the copy only
     if (split == &sched->splits[sched->prefetch_split]) {
