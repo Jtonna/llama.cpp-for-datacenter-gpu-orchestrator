@@ -239,6 +239,30 @@ Made on `potluck` at `cd0148a68`, next to changes 8 and 10 (separate branches); 
 - **Release:** `potluck-llama-v0.4.4` (`db83191c4`), with changes 14 to 16 and the draft/MTP parts of change 12; live in Potluck v115 since 2026-12-11 01:51 UTC. Potluck passes `--checkpoint-near-min-step 2048 --ctx-checkpoints-device 2` for every profile; five profiles whose tightest device has no room for the two copies keep `--ctx-checkpoints-device 0`. Through Potluck after the switch: Qwen4 decode 50.8 tokens/s on 1.1k prompts and 45.1 at 27.6k (50.8 and 44.5 on v0.4.3), the server's prefill figure on 1.1k prompts 286 tokens/s (188, because the prompt time no longer holds three state copies); Qwen3.6 on a console host 70.8 and 57.3 (69.8 and 56.5), prefill 521 (373); Qwen3.8 27B 18.2 (18.0), prefill 142 (114). Measured per checkpoint on a device: 53 MiB per worker for Qwen3.8 27B on three consoles, 320 MiB for gemma-4-12b at 16k on one (the whole window).
 - **Open:** a conversation that returns from the host prompt cache has no device-held checkpoints, so an edit right after the return re-reads the prompt. A worker keeps about 65 MB after its first load and unload, with or without this change.
 
+## 18. Faster MoE expert mat-vecs on AMD RDNA (Vulkan) (2026-12-11, `4fd24aebd`, `0296cbc60`, branch `perf/vk-moe-matvec`, not released yet)
+
+- **What Potluck needed:** faster decode of the MoE models on the consoles. Profiles of Qwen4 and Qwen3.6 workers showed the experts' down projection (2048 rows of 512 weights, 8 of 256 experts per token) well below the PS5's memory bandwidth: q6_K at 210 GB/s, iq4_xs at 184.
+- **What stock llama.cpp did:**
+  - The q6_K mat-vec copies each super-block's 16 scales into shared memory with two barriers per row.
+  - On AMD RDNA a K-quant or iq4_xs mat-vec workgroup (one subgroup of 32) takes 2 (K-quants) or 4 (iq4_xs) rows. A down row of 512 weights is two super-blocks, so one workgroup reads only about 0.8 KB before its reduction, and launch and reduction dominate.
+- **What the fork changed:**
+  - The q6_K mat-vec reads its 4 scales per thread directly from the block (4 16-bit loads) and drops the shared memory and barriers. All q6_K mat-vecs use it (dense and MUL_MAT_ID).
+  - MUL_MAT_ID mat-vecs of q4_K, q5_K, q6_K and iq4_xs with rows of at most 2 super-blocks (k <= 512) use a second pipeline with twice the rows per workgroup. Chosen by shape. Created only on AMD devices other than GCN (GCN already uses 4 rows). A sweep of 1, 2, 4 and 8 rows (q4_K/q5_K/q6_K; iq types twice that) found 2x best at k = 512 and the default best at k = 2048.
+- **How Potluck uses it:** always on the consoles, once a release carries it; no setting.
+- **Compatibility:** Vulkan backend only. No wire or file format change; a worker with this change works with any host of the same protocol.
+- **Tests:** `test-backend-ops` eval cases for the short-row path: the production down shape (256 experts, 8 used, one token), a row count that is not a multiple of the rows per workgroup, 1 super-block rows, 2 tokens, the weighted expert sum (`MOE_DOWN_SUM`) and gate+up+swiglu at the same width, for each of the four types. Perf cases at the Qwen4/Qwen3.6 decode shapes. On a PS5 (RADV GFX1013) against the CPU: `MUL_MAT_ID` 1530 of 1530, `MOE_DOWN_SUM` 39 of 39, `MUL_MAT_FUSION` 1958 of 1958, `MUL_MAT` q6_K 63 of 63 (base `32f125c7b`: the same suites pass). The short-row pipeline is only created on AMD RDNA, so lavapipe and the CPU-only `test.sh` do not run it; the check is a run of `test-backend-ops test -b Vulkan0 -o MUL_MAT_ID` (and the other three) on a console.
+- **Measured effect:** 2026-12-11, PS5 GPU clock pinned at 2230 MHz.
+
+  | `test-backend-ops perf`, one PS5 | base | this change |
+  |---|---|---|
+  | q6_K down 2048x512, 8 of 256 experts | 32.74 us (210 GB/s) | 24.53 us (281 GB/s) |
+  | q5_K down | 22.33 us | 20.92 us |
+  | iq4_xs down | 24.27 us | 20.90 us |
+  | q4_K / q5_K / iq3_s gate 512x2048 | 15.7 / 18.1 / 18.2 us | unchanged |
+
+  Qwen4 decode, PS5 host and two PS5 workers (host and workers on the same build), two pairs in reversed order, text byte-identical in all 4 prompts: decode gap median after a 1.1k prompt 18.90 / 18.92 ms to 18.62 / 18.60 ms (52.9 to 53.7 tok/s), after a 27.6k prompt 21.51 / 21.57 ms to 20.35 / 20.36 ms (46.4 to 49.1 tok/s). Prefill unchanged. The gain at 27.6k is larger than the sum of the kernel gains and is not explained yet.
+- **Open:** QA run (20 questions, 10 tool calls), worker op tables at depth, the production shape (CUDA host). The expert gate+up pair still takes two dispatches (about 30 us per stage left by microbenchmark).
+
 ## Measured results
 
 These are measurements on the fork's authors' own cluster and network, not general benchmarks. Other hardware or networks will give different numbers.
