@@ -2284,6 +2284,60 @@ static void ggml_sched_copy_stats_add(ggml_backend_t input_backend, const struct
     }
 }
 
+// true if every value converted to f16 without overflow (an inf or nan result means the source did not fit)
+static bool ggml_sched_f32_to_f16(const float * src, ggml_fp16_t * dst, size_t n) {
+    ggml_fp32_to_fp16_row(src, dst, (int64_t) n);
+    for (size_t i = 0; i < n; i++) {
+        if ((dst[i] & 0x7C00) == 0x7C00) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Copies a computed activation to the backend of the next split. When the source or the destination buffer can move
+// f32 data as f16 (set_tensor_f16 / get_tensor_f16: the RPC backend, for workers that advertise it), the tensor
+// crosses that link as f16: half the bytes per boundary, values rounded to f16. Anything the f16 path cannot take
+// (another type, a strided view, a value outside the f16 range, a buffer without the functions) is copied as before.
+// GGML_SCHED_NO_F16_COPY=1 turns the f16 path off.
+static void ggml_backend_sched_copy_activation(const struct ggml_tensor * input, struct ggml_tensor * input_cpy) {
+    static const bool enabled = getenv("GGML_SCHED_NO_F16_COPY") == nullptr;
+    ggml_backend_buffer_t src_buf = input->view_src ? input->view_src->buffer : input->buffer;
+    ggml_backend_buffer_t dst_buf = input_cpy->view_src ? input_cpy->view_src->buffer : input_cpy->buffer;
+    const size_t n = (size_t) ggml_nelements(input);
+    const bool src_f16 = src_buf != NULL && src_buf->iface.get_tensor_f16 != NULL;
+    const bool dst_f16 = dst_buf != NULL && dst_buf->iface.set_tensor_f16 != NULL;
+    if (!enabled || !(src_f16 || dst_f16) || input->type != GGML_TYPE_F32 || input_cpy->type != GGML_TYPE_F32 || n == 0 ||
+            ggml_nbytes(input) != n*sizeof(float) || ggml_nbytes(input_cpy) != n*sizeof(float) ||
+            !ggml_is_contiguous(input) || !ggml_is_contiguous(input_cpy)) {
+        ggml_backend_tensor_copy(input, input_cpy);
+        return;
+    }
+
+    std::vector<ggml_fp16_t> half(n);
+    std::vector<float> full;
+    bool have_half = src_f16 && src_buf->iface.get_tensor_f16(src_buf, input, half.data(), n);
+    if (!have_half) {
+        // exact read; the destination may still take f16
+        if (!dst_f16) {
+            ggml_backend_tensor_copy(input, input_cpy);
+            return;
+        }
+        full.resize(n);
+        ggml_backend_tensor_get(input, full.data(), 0, n*sizeof(float));
+        have_half = ggml_sched_f32_to_f16(full.data(), half.data(), n);
+    }
+    if (have_half && dst_f16 && dst_buf->iface.set_tensor_f16(dst_buf, input_cpy, half.data(), n)) {
+        return;
+    }
+    if (full.empty()) {
+        // read as f16, the destination takes f32 only
+        full.resize(n);
+        ggml_fp16_to_fp32_row(half.data(), full.data(), (int64_t) n);
+    }
+    ggml_backend_tensor_set(input_cpy, full.data(), 0, n*sizeof(float));
+}
+
 static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
@@ -2346,7 +2400,11 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         } else {
             ggml_backend_synchronize(split_backend);
         }
-        ggml_backend_tensor_copy(input, input_cpy);
+        if (ggml_backend_sched_is_host_weight(input)) {
+            ggml_backend_tensor_copy(input, input_cpy);
+        } else {
+            ggml_backend_sched_copy_activation(input, input_cpy);
+        }
     }
     return false;
 }

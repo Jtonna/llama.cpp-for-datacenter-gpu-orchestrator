@@ -77,6 +77,11 @@ extern "C" {
         void         (*get_tensor_n) (ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors,       void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors);
         // (optional) batched tensor copies: returns true if all copies were performed, false if unsupported and no copies were performed
         bool         (*cpy_tensor_n) (ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors);
+        // (optional) a whole contiguous f32 tensor moved as f16, for buffers whose data crosses a slow link (half the bytes, lossy).
+        // Both return false, with nothing transferred, if the buffer cannot do it for this tensor;
+        // get_tensor_f16 also when a value does not fit f16. The caller then uses set_tensor / get_tensor.
+        bool         (*set_tensor_f16)(ggml_backend_buffer_t buffer,       struct ggml_tensor * tensor, const ggml_fp16_t * data, size_t n_elements);
+        bool         (*get_tensor_f16)(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor,       ggml_fp16_t * data, size_t n_elements);
     };
 
     struct ggml_backend_buffer {
