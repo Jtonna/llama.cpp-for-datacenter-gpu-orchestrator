@@ -832,6 +832,10 @@ struct server_slot {
             SLT_INF(*this,
                     "draft acceptance = %0.5f (%5d accepted / %5d generated), mean len = %5.2f\n",
                     draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
+            SLT_INF(*this,
+                    "draft checkpoints = %5d saved / %5d restored, %10.3f MiB moved (rollback window %u)\n",
+                    (int) stats.n_spec_ckpt, (int) stats.n_spec_ckpt_restore,
+                    (double) stats.n_spec_ckpt_bytes / 1024.0 / 1024.0, llama_n_rs_seq(ctx_tgt));
             SLT_TRC(*this,
                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
         }
@@ -1528,6 +1532,10 @@ private:
 
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
             SRV_TRC("%s", "speculative decoding will use checkpoints\n");
+        }
+
+        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+            SRV_INF("speculative drafts are rolled back in place, up to %u tokens per draft\n", llama_n_rs_seq(ctx_tgt));
         }
 
         // setup slots
@@ -3963,7 +3971,13 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                // [TAG_RECURRENT_REPLAY] a draft never overruns the rollback window of a recurrent context: past it,
+                // the verify step would need a checkpoint of the whole recurrent state (a round trip through the host)
+                int n_draft_max = slot.get_n_draft_max();
+                n_draft_max = common_context_cap_draft(ctx_tgt_seq_rm_type, llama_n_rs_seq(ctx_tgt), n_draft_max);
+                if (ctx_dft) {
+                    n_draft_max = common_context_cap_draft(ctx_dft_seq_rm_type, llama_n_rs_seq(ctx_dft), n_draft_max);
+                }
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -4049,6 +4063,9 @@ private:
                     //const int64_t t_start = ggml_time_us();
 
                     ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+
+                    slot.stats.n_spec_ckpt       += 1;
+                    slot.stats.n_spec_ckpt_bytes += ckpt.size();
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
@@ -5073,6 +5090,9 @@ private:
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
                         GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+
+                        slot.stats.n_spec_ckpt_restore += 1;
+                        slot.stats.n_spec_ckpt_bytes   += ckpt.size();
 
                         if (slot.ctx_dft) {
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));

@@ -164,6 +164,9 @@ json server_slot_stats::to_json() const {
     if (n_draft_tokens > 0) {
         base["draft_n"]          = n_draft_tokens;
         base["draft_n_accepted"] = n_draft_accepted;
+        base["draft_ckpt_n"]       = n_spec_ckpt;
+        base["draft_ckpt_restore"] = n_spec_ckpt_restore;
+        base["draft_ckpt_bytes"]   = n_spec_ckpt_bytes;
     }
 
     return base;

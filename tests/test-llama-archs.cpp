@@ -1136,12 +1136,14 @@ static bool check_causal_attn_toggle(
     return ok;
 }
 
-// speculative decoding: each step decodes a token and 0 to n_draft_max drafts, then rejects the drafts
-// the logits of the token must match a decode without drafts
-static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+// speculative decoding: each step decodes a token and 0 to n_draft_max drafts, accepts the first k of them (the true
+// next tokens, k random in [0, n_draft]) and rolls back the rest (wrong tokens) with seq_rm only
+// the logits of the token and of every accepted draft must match a decode without drafts
+// [TAG_RECURRENT_REPLAY] Potluck change 24 runs this at windows of 2, 8 and 16 (ngram-mod drafts up to 32 tokens)
+static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref,
+                                   const uint32_t n_draft_max = 2, const uint32_t seed = 1234) {
     const uint32_t n_vocab     = llama_vocab_n_tokens(llama_model_get_vocab(model));
     const uint32_t n_tokens    = tokens.size();
-    const uint32_t n_draft_max = 2;
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx           = 0;
@@ -1163,29 +1165,92 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
         throw std::runtime_error("failed to decode batch");
     }
 
+    std::mt19937 rng(seed);
     std::vector<float> logits;
     std::vector<float> ref;
-    for (uint32_t pos = n_tokens/2; pos < n_tokens; pos++) {
+    uint32_t pos = n_tokens/2;
+    while (pos < n_tokens) {
+        const uint32_t n_draft = rng() % (n_draft_max + 1);
+        // accepted drafts must be true tokens of the reference sequence
+        const uint32_t n_accept = std::min<uint32_t>(rng() % (n_draft + 1), n_tokens - 1 - pos);
+
         batch.clear();
         batch.add(tokens[pos], pos, 0, true);
-        const uint32_t n_draft = pos % (n_draft_max + 1);
         for (uint32_t i = 1; i <= n_draft; i++) {
-            batch.add((tokens[pos] + i) % n_vocab, pos + i, 0, true);
+            const llama_token t = i <= n_accept ? tokens[pos + i] : (llama_token) ((tokens[std::min(pos + i, n_tokens - 1)] + i) % n_vocab);
+            batch.add(t, pos + i, 0, true);
         }
         if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
             throw std::runtime_error("failed to decode batch");
         }
 
-        const float * logits_ith = llama_get_logits_ith(lctx.get(), 0);
-        logits.insert(logits.end(), logits_ith, logits_ith + n_vocab);
-        ref.insert(ref.end(), logits_ref.begin() + (size_t) pos*n_vocab, logits_ref.begin() + (size_t) (pos + 1)*n_vocab);
+        for (uint32_t j = 0; j <= n_accept; j++) {
+            const float * logits_ith = llama_get_logits_ith(lctx.get(), j);
+            logits.insert(logits.end(), logits_ith, logits_ith + n_vocab);
+            ref.insert(ref.end(), logits_ref.begin() + (size_t) (pos + j)*n_vocab, logits_ref.begin() + (size_t) (pos + j + 1)*n_vocab);
+        }
 
-        if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, pos + 1, -1)) {
+        if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, pos + n_accept + 1, -1)) {
             throw std::runtime_error("failed to reject the drafts");
         }
+        pos += n_accept + 1;
     }
 
     return nmse(ref, logits);
+}
+
+// a verify step whose d drafts are all accepted, then one more decode: the logits must be bit-identical between a
+// context with the rollback window (the step is kept pending and replayed) and one without (committed at once)
+static bool check_draft_accept_exact(llama_model * model, const std::vector<llama_token> & tokens, const uint32_t d) {
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const uint32_t h       = tokens.size()/2;
+    GGML_ASSERT(h + d + 2 <= tokens.size());
+
+    std::vector<float> out[2];
+    for (int k = 0; k < 2; k++) {
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx           = 0;
+        ctx_params.n_threads       = 4;
+        ctx_params.n_threads_batch = 4;
+        ctx_params.n_ubatch        = 64;
+        ctx_params.n_rs_seq        = k == 0 ? d : 0;
+
+        llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+        if (!lctx) {
+            throw std::runtime_error("failed to create llama context");
+        }
+
+        common_batch batch(lctx.get());
+        // the prefix one token at a time, so both contexts see the same ubatches
+        for (uint32_t pos = 0; pos < h; pos++) {
+            batch.clear();
+            batch.add(tokens[pos], pos, 0, false);
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("failed to decode batch");
+            }
+        }
+        batch.clear();
+        for (uint32_t i = 0; i <= d; i++) {
+            batch.add(tokens[h + i], h + i, 0, true);
+        }
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+        batch.clear();
+        batch.add(tokens[h + d + 1], h + d + 1, 0, true);
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+        const float * l = llama_get_logits_ith(lctx.get(), 0);
+        out[k].assign(l, l + n_vocab);
+    }
+
+    if (memcmp(out[0].data(), out[1].data(), n_vocab*sizeof(float)) != 0) {
+        LOG_ERR("%s: d=%u: logits after an accepted draft differ with and without the rollback window (nmse %.3e)\n",
+                __func__, d, nmse(out[1], out[0]));
+        return false;
+    }
+    return true;
 }
 
 static bool moe_mandatory(const llm_arch arch) {
@@ -1636,11 +1701,21 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
                         // the k-pool layout is updated in place when drafts are rejected
                         // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
-                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
-                            const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
-                            if (!(nmse_rollback <= 1e-4)) {
+                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_QWEN35MOE) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                            for (const uint32_t n_draft_max : { 2u, 8u, 16u }) {
+                                const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev, n_draft_max, seed + n_draft_max);
+                                if (!(nmse_rollback <= 1e-4)) {
+                                    LOG_ERR("%s: rollback at window %u: nmse %.3e\n", llama_arch_name(arch), n_draft_max, nmse_rollback);
+                                    if (test_ok) {
+                                        status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
+                                    }
+                                    test_ok = false;
+                                }
+                            }
+                            // bit-exact only where the backend result does not depend on the batch layout (CPU)
+                            if (dc.devs.size() == 1 && ggml_backend_dev_type(dc.devs[0]) == GGML_BACKEND_DEVICE_TYPE_CPU && !dc.host_experts && !check_draft_accept_exact(model_and_ctx_dev.first.get(), tokens, 8)) {
                                 if (test_ok) {
-                                    status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
+                                    status_nmse = "\033[1;31mFAIL\033[0m (accept exact)";
                                 }
                                 test_ok = false;
                             }

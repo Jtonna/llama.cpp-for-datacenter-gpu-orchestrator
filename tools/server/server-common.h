@@ -460,6 +460,12 @@ struct server_slot_stats {
     uint64_t n_draft_accepted    = 0;
     uint64_t n_draft_verif_steps = 0;
 
+    // [TAG_RECURRENT_REPLAY] speculative checkpoints of the target state: taken before a verify step whose draft
+    // the context cannot roll back by itself, restored after a rejection; 0 when every draft fits the rollback window
+    uint64_t n_spec_ckpt         = 0;
+    uint64_t n_spec_ckpt_restore = 0;
+    uint64_t n_spec_ckpt_bytes   = 0; // bytes saved plus bytes restored
+
     // these are absolute timestamps (in us)
     // note: must be signed - they are subtracted before the later ones are set
     int64_t t_start       = 0;

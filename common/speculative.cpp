@@ -2689,7 +2689,11 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         }
         result[n - 1] = dparams.id_last;
 
-        for (int i = 0; i < params.n_max; ++i) {
+        // the caller cuts the draft to dparams.n_max (the rollback window of a recurrent target): look no further
+        // than needed, but still ask for n_min matching tokens before drafting anything
+        const int n_lookup = dparams.n_max > 0 ? std::min(params.n_max, std::max(params.n_min, dparams.n_max)) : params.n_max;
+
+        for (int i = 0; i < n_lookup; ++i) {
             const llama_token token = mod.get(result.data() + i);
             if (token == common_ngram_mod::EMPTY) {
                 if (i < params.n_min) {
@@ -2702,14 +2706,18 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             }
             result[n + i] = token;
         }
+        result.resize(std::min(result.size(), n + (size_t) n_lookup));
 
         // only return the m tokens that were drafted
         for (size_t i = 0; n + i < result.size(); ++i) {
             result[i] = result[n + i];
         }
         result.resize(result.size() - n);
+        if (dparams.n_max > 0 && (int) result.size() > dparams.n_max) {
+            result.resize(dparams.n_max);
+        }
 
-        // store length of drafted n-gram for later acceptance analysis
+        // store length of drafted n-gram for later acceptance analysis (the tokens that are verified)
         sinfo.n_draft_last = result.size();
     }
 

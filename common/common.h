@@ -38,6 +38,9 @@
 
 #define COMMON_RECURSIVE_LIMIT 128
 
+// the longest recurrent rollback window (n_rs_seq) asked for speculative decoding; longer drafts are cut to it
+#define LLAMA_SPEC_RS_SEQ_MAX 32
+
 #define COM_DBG(fmt, ...) LOG_DBG("cmn  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define COM_TRC(fmt, ...) LOG_TRC("cmn  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define COM_INF(fmt, ...) LOG_INF("cmn  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -420,18 +423,9 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
-    uint32_t need_n_rs_seq() const {
-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
-        });
-
-        return needs_rs_seq ? draft.n_max : 0u;
-    }
+    // [TAG_RECURRENT_REPLAY] rollback window of the target context (llama_context_params::n_rs_seq): the longest
+    // draft of any configured drafter, model or n-gram, at most LLAMA_SPEC_RS_SEQ_MAX; 0 without speculative decoding
+    uint32_t need_n_rs_seq() const;
 };
 
 struct common_params_diffusion {
@@ -1102,6 +1096,10 @@ enum common_context_seq_rm_type {
 // check if the llama_context can remove sequences
 // note: clears the memory of the context
 common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx);
+
+// the longest draft a context can verify and roll back without a state checkpoint: on a context of type RS a draft
+// longer than its window (n_rs_seq) would need a full checkpoint of the recurrent state, so it is cut to the window
+int32_t common_context_cap_draft(common_context_seq_rm_type type, uint32_t n_rs_seq, int32_t n_draft_max);
 
 struct common_memory {
     llama_context * ctx_tgt = nullptr;

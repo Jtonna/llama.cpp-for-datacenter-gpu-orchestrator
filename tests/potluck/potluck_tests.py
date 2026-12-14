@@ -207,9 +207,9 @@ class Harness:
     # ---- host
 
     def host(self, endpoints: list[int], env: dict[str, str] | None = None, extra: list[str] | None = None,
-             name: str = "host", preload: str | None = None) -> "Host":
+             name: str = "host", preload: str | None = None, model: Path | None = None) -> "Host":
         port = self.port()
-        argv = [self.server_bin, "-m", str(self.model), "--host", "127.0.0.1", "--port", str(port),
+        argv = [self.server_bin, "-m", str(model or self.model), "--host", "127.0.0.1", "--port", str(port),
                 "-c", "256", "-np", "1", "-t", "2", "-ngl", "99", "-fit", "off", "--no-webui", "-lv", "4"]
         if endpoints:
             argv += ["--rpc", ",".join(f"127.0.0.1:{p}" for p in endpoints), "-ts", ",".join("1" for _ in endpoints)]
@@ -292,6 +292,9 @@ class Proxy:
         self.lock = threading.Lock()
         self.frames: collections.Counter[int] = collections.Counter()
         self.tensor_bytes = 0
+        # every byte through the proxy: requests (client to worker) and responses (worker to client)
+        self.bytes_c2s = 0
+        self.bytes_s2c = 0
         # SET_TENSOR_DELTA requests by mode (0 patch, 1 base, 2 base after dropping all regions)
         self.delta_modes: collections.Counter[int] = collections.Counter()
         self.delta_log: list[tuple[str, int, int, int]] = []  # first requests: (tensor, size, n_runs, mode)
@@ -348,6 +351,8 @@ class Proxy:
                 data = u.recv(1 << 16)
                 if not data:
                     break
+                with self.lock:
+                    self.bytes_s2c += len(data)
                 c.sendall(data)
         except OSError:
             pass
@@ -364,6 +369,7 @@ class Proxy:
                     self.on_cmd(cmd)
                 with self.lock:
                     self.frames[cmd] += 1
+                    self.bytes_c2s += 9 + size
                 u.sendall(hdr)
                 left = size
                 if cmd in TENSOR_DATA_CMDS and size >= RPC_TENSOR_NAME_OFFSET + RPC_TENSOR_NAME_SIZE:
@@ -1084,6 +1090,88 @@ def c_known_gap(h: Harness) -> None:
     check(not RE_REQUIRED.search(log), "rpc_file_load_required was logged")
     done = w.done_lines()
     check(len(done) == 1 and done[0][2] == done[0][3] > 0, f"the reachable worker did not load the whole offloaded model: {done}")
+
+
+@case("spec-ngram-replay")
+def c_spec_ngram_replay(h: Harness) -> None:
+    """Change 24 ([TAG_RECURRENT_REPLAY]): ngram-mod on a hybrid delta-net model (a small generated qwen35moe) through an
+    RPC worker. The rollback window is sized from ngram-mod's n_max, so a draft is rolled back in place: no speculative
+    checkpoint is taken (timings draft_ckpt_n 0) and the recurrent state does not cross the wire per verify step.
+    At temperature 0 the text is identical to the same server without speculative decoding (CPU backend)."""
+    check(h.archs_bin is not None, "--archs was not given")
+    gen = h.dir / "gen"
+    gen.mkdir()
+    subprocess.run([h.archs_bin, "-a", "^qwen35moe$", "-o", str(gen)], check=True, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=300)
+    models = sorted(gen.glob("*.gguf"))
+    check(len(models) >= 1, f"test-llama-archs wrote no model: {list(gen.iterdir())}")
+    model = models[0]
+
+    # a repeating prompt; a random model at temperature 0 also tends to repeat itself, which ngram-mod drafts
+    prompt = [1] + list(range(10, 26)) * 4
+    n_predict = 120  # the generated model has a 256-token context
+
+    def run(name: str, extra: list[str]) -> dict:
+        w = h.worker(name=f"worker-{name}")
+        x = h.proxy(w)
+        host = h.host([x.port], extra=extra, name=f"host-{name}", model=model)
+        host.wait_ready()
+        b0 = (x.bytes_c2s, x.bytes_s2c, x.count(CMD_GRAPH_COMPUTE) + x.count(CMD_GRAPH_RECOMPUTE))
+        body = {"prompt": prompt, "n_predict": n_predict, "temperature": 0, "seed": 42, "cache_prompt": False,
+                "ignore_eos": True, "return_tokens": True}
+        req = urllib.request.Request(f"http://127.0.0.1:{host.port}/completion", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=600) as r:
+            res = json.load(r)
+        b1 = (x.bytes_c2s, x.bytes_s2c, x.count(CMD_GRAPH_COMPUTE) + x.count(CMD_GRAPH_RECOMPUTE))
+        host.stop()
+        t = res.get("timings") or {}
+        out = {"tokens": res.get("tokens") or [], "timings": t, "c2s": b1[0] - b0[0], "s2c": b1[1] - b0[1],
+               "graphs": b1[2] - b0[2], "log": host.proc.text()}
+        steps = max(1, out["graphs"])
+        print(f"{name}: tokens {len(out['tokens'])}, draft_n {t.get('draft_n', 0)}, accepted {t.get('draft_n_accepted', 0)}, "
+              f"ckpt {t.get('draft_ckpt_n', '-')}/{t.get('draft_ckpt_restore', '-')} ({t.get('draft_ckpt_bytes', '-')} B), "
+              f"graphs {out['graphs']}, wire per graph: {out['c2s'] / steps:.0f} B to the worker, {out['s2c'] / steps:.0f} B back")
+        return out
+
+    base = run("base", [])
+    spec = run("ngram", ["--spec-type", "ngram-mod", "--spec-ngram-mod-n-max", "8", "--spec-ngram-mod-n-min", "2",
+                         "--spec-ngram-mod-n-match", "4"])
+
+    check(len(base["tokens"]) == n_predict, f"base: {len(base['tokens'])} tokens")
+    check(spec["tokens"] == base["tokens"], f"the speculative output differs from the plain decode:\n{spec['tokens']}\n{base['tokens']}")
+    t = spec["timings"]
+    check(t.get("draft_n", 0) > 0 and t.get("draft_n_accepted", 0) > 0, f"ngram-mod drafted or accepted nothing: {t}")
+    check(t.get("draft_ckpt_n") == 0 and t.get("draft_ckpt_restore") == 0 and t.get("draft_ckpt_bytes") == 0,
+          f"speculative checkpoints were taken: {t}")
+    check("rolled back in place, up to 8 tokens" in spec["log"], "the server did not report a rollback window of 8")
+    check("speculative checkpoint" not in spec["log"], "the server log shows a speculative checkpoint")
+    # fewer verify graphs than tokens, and no state round trip: the bytes back from the worker per graph stay at the
+    # plain decode's level (a checkpoint would add the whole recurrent state of the worker's layers per step)
+    check(spec["graphs"] < base["graphs"], f"speculation did not save forward passes: {spec['graphs']} vs {base['graphs']}")
+    check(spec["s2c"] <= base["s2c"] * 1.5 + 65536, f"bytes back from the worker: {spec['s2c']} with ngram-mod, {base['s2c']} without")
+
+
+@case("draft-rollback-archs")
+def c_draft_rollback_archs(h: Harness) -> None:
+    """Change 24: test-llama-archs for the delta-net archs Potluck serves (qwen35moe, qwen4exp) on CPU and through a
+    loopback RPC worker: draft rollback at windows 2, 8 and 16 with partial acceptance, and on CPU the bit-exact check
+    (logits after an accepted draft equal with and without the rollback window)."""
+    check(h.archs_bin is not None, "--archs was not given")
+    w = h.worker(name="worker-archs")
+    log = h.logpath("archs")
+    full_env = {k: v for k, v in os.environ.items() if k not in Proc.SCRUB}
+    with open(log, "wb") as out:
+        p = subprocess.run([h.archs_bin, "-a", "^(qwen35moe|qwen4exp)$", "-s", "42", "--rpc", f"127.0.0.1:{w.port}"],
+                           stdout=out, stderr=subprocess.STDOUT, env=full_env, timeout=800)
+    text = log.read_text(errors="replace")
+    print("\n".join(ln for ln in text.splitlines() if "qwen" in ln or "Summary" in ln or "rollback" in ln)[-4000:])
+    check(p.returncode == 0 and "test(s) passed" in text, f"test-llama-archs exited {p.returncode}, see {log}")
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    for arch in ("qwen35moe", "qwen4exp"):
+        rows = [ln for ln in plain.splitlines() if ln.strip(" |").startswith(arch)]
+        check(any("RPC" in ln and " OK" in ln for ln in rows), f"{arch}: no passing row on the RPC worker: {rows}")
+        check(any("CPU" in ln and " OK" in ln for ln in rows), f"{arch}: no passing row on CPU: {rows}")
 
 
 def main() -> int:

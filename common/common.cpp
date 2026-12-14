@@ -15,6 +15,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -1619,6 +1620,35 @@ done:
     llama_synchronize(ctx);
 
     return res;
+}
+
+int32_t common_context_cap_draft(common_context_seq_rm_type type, uint32_t n_rs_seq, int32_t n_draft_max) {
+    if (type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+        return std::min(n_draft_max, (int32_t) n_rs_seq);
+    }
+    return n_draft_max;
+}
+
+uint32_t common_params_speculative::need_n_rs_seq() const {
+    const bool any = std::any_of(types.begin(), types.end(), [](auto t) {
+        return t != COMMON_SPECULATIVE_TYPE_NONE && t != COMMON_SPECULATIVE_TYPE_COUNT;
+    });
+    if (!any) {
+        return 0;
+    }
+
+    // every drafter counts: an n-gram draft that does not fit the window needs a checkpoint of the whole recurrent
+    // state, which on RPC devices is a round trip of the state through the host per verify step
+    const int32_t n_max = common_speculative_n_max(this);
+    if (n_max > LLAMA_SPEC_RS_SEQ_MAX) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            COM_INF("the longest draft (%d) is above the recurrent rollback window, drafts are cut to %d tokens\n",
+                    n_max, LLAMA_SPEC_RS_SEQ_MAX);
+        }
+        return LLAMA_SPEC_RS_SEQ_MAX;
+    }
+    return (uint32_t) std::max(0, n_max);
 }
 
 static void common_context_seq_rm(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
