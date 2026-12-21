@@ -1,7 +1,7 @@
 # Potluck llama builds
 
 This fork publishes its own builds of `llama-server` and `rpc-server` for
-[Potluck](https://github.com/Jtonna/datacenter-gpu-orchestrator), the scheduler
+[Potluck](https://github.com/Jtonna/mixed-hardware-ai-datacenter), the scheduler
 that runs models across a pool of machines. A release is made by
 `.github/workflows/release.yml` when a tag `potluck-llama-v*` is pushed. Nothing
 is built or published by hand.
