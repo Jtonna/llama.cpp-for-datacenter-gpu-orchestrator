@@ -4,9 +4,9 @@ This is a fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), m
 
 ## Potluck and this build
 
-[Potluck](https://github.com/Jtonna/datacenter-gpu-orchestrator) pools mixed Linux machines, such as game consoles, laptops and desktops, into one cluster that runs large language models behind an OpenAI-compatible API. A model too large for one machine is split across several: one host program, `llama-server`, and one `rpc-server` worker on each other machine.
+[Potluck](https://github.com/Jtonna/mixed-hardware-ai-datacenter) pools mixed Linux machines, such as game consoles, laptops and desktops, into one cluster that runs large language models behind an OpenAI-compatible API. A model too large for one machine is split across several: one host program, `llama-server`, and one `rpc-server` worker on each other machine.
 
-How Potluck uses this build, as its code and its [agent contract](https://github.com/Jtonna/datacenter-gpu-orchestrator/blob/main/docs/agent-contract.md) show:
+How Potluck uses this build, as its code and its [agent contract](https://github.com/Jtonna/mixed-hardware-ai-datacenter/blob/main/docs/agent-contract.md) show:
 
 - **Same build everywhere.** Host and workers must come from the same fork commit. Potluck checks at start that its own `llama-server` reports (`--version`) the commit its release names, hashes every program file of the release against its `SHA256SUMS`, and refuses to serve the release, and so to start any load, when a check fails (agent contract, sections 5.1 and 5.2).
 - **Workers.** Potluck's agent starts `rpc-server` on each worker. When the pool setting `worker_model_dir` is on (it is off by default), the agent adds `--model-dir` pointing at the node's model folder, on the consoles the model share mounted read-only over NFS (sections 6.2 and 8).

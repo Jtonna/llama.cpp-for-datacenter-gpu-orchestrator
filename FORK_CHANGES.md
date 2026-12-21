@@ -1,6 +1,6 @@
 # Fork changes
 
-This repository is a fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), made for [Potluck](https://github.com/Jtonna/datacenter-gpu-orchestrator), which splits large models across several machines with `llama-server` and `rpc-server`. For general llama.cpp use, go upstream.
+This repository is a fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), made for [Potluck](https://github.com/Jtonna/mixed-hardware-ai-datacenter), which splits large models across several machines with `llama-server` and `rpc-server`. For general llama.cpp use, go upstream.
 
 The fork changes these things:
 
