@@ -70,14 +70,22 @@ static std::vector<float> run_logits(llama_model * model) {
     if (!ctx) {
         return {};
     }
-    std::vector<llama_token> prompt = {1, 300, 301, 302, 303, 304, 305, 306};
-    llama_batch batch = llama_batch_get_one(prompt.data(), (int32_t) prompt.size());
+    const std::vector<llama_token> prompt = {1, 300, 301, 302, 303, 304, 305, 306};
+    llama_batch_ext * batch = llama_batch_ext_init(ctx);
+    int32_t last = -1;
+    for (size_t i = 0; i < prompt.size(); i++) {
+        last = llama_batch_ext_add_token(batch, 0, prompt[i]);
+        const llama_pos pos[4] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
+        llama_batch_ext_set_pos(batch, last, pos);
+    }
+    llama_batch_ext_set_output_logits(batch, last, true);
     std::vector<float> out;
-    if (llama_decode(ctx, batch) == 0) {
+    if (last >= 0 && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0) {
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
         const float * l = llama_get_logits_ith(ctx, -1);
         out.assign(l, l + n_vocab);
     }
+    llama_batch_ext_free(batch);
     llama_free(ctx);
     return out;
 }
@@ -116,7 +124,8 @@ int main(int argc, char ** argv) {
     llama_model_params mp = llama_model_default_params();
     mp.devices      = devs.data();
     mp.n_gpu_layers = 99;
-    mp.use_mmap     = false;
+    mp.load_mode       = LLAMA_LOAD_MODE_NONE; // both as llama_model_init_from_user sets them
+    mp.use_extra_bufts = false;
 
     // reference: the same model and devices, loaded from the file
     llama_model * ref_model = llama_model_load_from_file(path.c_str(), mp);
