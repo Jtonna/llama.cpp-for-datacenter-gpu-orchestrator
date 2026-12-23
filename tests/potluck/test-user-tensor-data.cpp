@@ -205,13 +205,15 @@ int main(int argc, char ** argv) {
         rc = 1;
     } else {
         double max_ref = 0.0, max_diff = 0.0;
+        bool finite = true;
         for (size_t i = 0; i < ref.size(); i++) {
+            finite = finite && std::isfinite(ref[i]) && std::isfinite(got[i]);
             max_ref  = std::max(max_ref,  (double) std::fabs(ref[i]));
             max_diff = std::max(max_diff, (double) std::fabs(ref[i] - got[i]));
         }
         const bool same = memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0;
         printf("logits: %s, max |diff| %.3g, max |ref| %.3g\n", same ? "bit-identical" : "differ", max_diff, max_ref);
-        if (max_diff > 1e-4 * std::max(1.0, max_ref)) {
+        if (!finite || max_diff > 1e-4 * std::max(1.0, max_ref)) {
             fprintf(stderr, "FAIL: logits differ from the model loaded from the file\n");
             rc = 1;
         }
