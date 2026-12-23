@@ -28,17 +28,37 @@ Upstream base: [`f7c9e791e`](https://github.com/ggml-org/llama.cpp/commit/f7c9e7
 
 ## 1. Parallel upload to workers
 
-- **What and why:** the loader loads each model context (one per buffer type, so one per RPC worker) on its own thread, so all workers receive their weights at the same time instead of one after another. On the mmap path each tensor for a device with async sets and events goes with `ggml_backend_tensor_set_async`; each async backend is synchronised once after all threads finish. A cancel (progress callback) or a required-mode refusal sets `load_cancelled` and the other threads stop at their next tensor; an exception from a thread is rethrown after all have joined. Measured: a 24B model on three workers 129.7 s to 57.2 s (2.27x); output byte-identical to stock on 16 profiles.
-- **Files and functions:** `src/llama-model-loader.cpp` `llama_model_loader::load_all_data`; `src/llama-model-loader.h` `load_mutex`, `load_cancelled`, `mmap_async_by_buf`; `src/llama-model.cpp` `llama_model_base::load_tensors` (the thread per context and the final sync).
-- **Limits:** async sets only on the mmap path and not with `--check-tensors`. Without mmap the threads still run in parallel, with blocking sets.
-- **Verify:** `ctest -L potluck -R 'parallel-upload'` (cases `parallel-upload-output`, `parallel-upload-concurrent-mmap`, `parallel-upload-concurrent-no-mmap`).
-- **Commits:** `a890dd6e8` on the current base (originally `6cff7a968`).
+- **What and why:** the loader loads each model context (one per buffer type, so one per RPC worker) on its own thread, so all workers receive their weights at the same time instead of one after another. On the mmap path each tensor for a device with async sets and events, in that device's own buffer type, goes with `ggml_backend_tensor_set_async` on a backend owned by that load call; each call drains its own backends before it returns. The final cleanup (unmapping unused ranges, the final progress callback) runs only in the last load call to finish (`n_load_active`), so `load_progress: fraction=1.00` means every worker has its data. The user `set_tensor_data` callback of `llama_model_init_from_user` runs under `load_mutex`, one tensor at a time. A cancel (progress callback) or a required-mode refusal sets `load_cancelled` and the other threads stop at their next tensor; so does an exception in a thread, which is rethrown after all have joined. Measured: a 24B model on three workers 129.7 s to 57.2 s (2.27x); output byte-identical to stock on 16 profiles.
+- **Files and functions:** `src/llama-model-loader.cpp` `llama_model_loader::load_all_data`; `src/llama-model-loader.h` `load_mutex`, `load_cancelled`, `n_load_active`; `src/llama-model.cpp` `llama_model_base::load_tensors` (the thread per context); `tests/potluck/test-user-tensor-data.cpp`.
+- **Limits:** async sets only on the mmap path and not with `--check-tensors`. Without mmap the threads still run in parallel, with blocking sets. A split buffer type (CUDA `-sm row`, SYCL) takes blocking sets.
+- **Verify:** `ctest -L potluck -R 'parallel-upload'` (cases `parallel-upload-output`, `parallel-upload-concurrent-mmap`, `parallel-upload-concurrent-no-mmap`, `parallel-upload-final-progress`, `parallel-upload-check-tensors`, `parallel-upload-user-data`).
+- **Commits:** `a890dd6e8` on the current base (originally `6cff7a968`); follow-ups in 1a.
+
+### 1a. Parallel load follow-ups (2026-12-23)
+
+- **What and why:** three review findings on change 1, fixed:
+  - The final cleanup ran as soon as `size_done` reached `size_data`. A sibling call could still be validating tensors (`--check-tensors` futures that read the mapping) or have uploads in flight. It now runs only in the last active call (`n_load_active`, under `load_mutex`), after that call drained its uploads.
+  - The async mmap upload now requires `buft == ggml_backend_dev_buffer_type(dev)`, as upstream's `upload_backend` does. Before, a split buffer type got `set_tensor_async` on the wrong backend, and CUDA asserted. Potluck uses layer split, so it never hit this.
+  - The user `set_tensor_data` callback runs under `load_mutex`. mtmd's callback seeks and reads one shared ifstream, so it was unsafe with 2 or more contexts.
+  - Also: the async upload backends are local to each `load_all_data` call. The shared `mmap_async_by_buf` map and change 2's lock around its lookup are gone. A worker exception sets `load_cancelled`.
+- **Files and functions:**
+  - `src/llama-model-loader.cpp`: `load_all_data` (the `n_load_active` guard, the local `mmap_async_backends`, the buft check, the user-callback lock) and `finalize_async_uploads` (now only logs the direct-load summary).
+  - `src/llama-model-loader.h`: `n_load_active`.
+  - `src/llama-model.cpp`: `load_tensors`.
+  - `tests/potluck/` (`test-user-tensor-data.cpp`, three cases).
+- **Verify:** `ctest -L potluck -R parallel-upload`.
+  - `parallel-upload-final-progress`: one worker is held after 1 MiB. While it is held there is no `fraction=1.00` line, and all three RPC buffers log `async RPC upload enabled`. After the release there is exactly one `fraction=1.00`, after the last `context load completed`.
+  - `parallel-upload-check-tensors`: three `--check-tensors` mmap loads, output identical. It does not tell the old and new loaders apart.
+  - `parallel-upload-user-data`: `llama_model_init_from_user` on two RPC workers with an mtmd-style shared-stream callback. The callback never runs concurrently, and the logits match a load from the file.
+  - With the old loader, `final-progress` and `user-data` fail.
+  - Not covered: the split buffer type (needs two GPUs with `-sm row`) and the exception path.
+- **Commits:** `bfb4ed5ea` (fix); tests `595b45e38`, `a1d9c877a`, `14697344d`, `9a98d21ab`.
 
 ## 2. Two loader thread-safety fixes
 
-- **What and why:** change 1 made two data races that upstream does not have. Without mmap, all threads shared one file position: every read now seeks to its own offset and reads under `file_mutex` (else a thread could read another tensor's bytes: wrong weights, no error). With mmap, the lookup in `mmap_async_by_buf` now takes `load_mutex`.
+- **What and why:** change 1 made two data races that upstream does not have. Without mmap, all threads shared one file position: every read now seeks to its own offset and reads under `file_mutex` (else a thread could read another tensor's bytes: wrong weights, no error). (With mmap, the lookup in the shared async-backend map also took `load_mutex`; since 1a that map is per call and needs no lock.)
 - **Files and functions:** `src/llama-model-loader.cpp` `load_all_data`, `load_data_range`; `src/llama-model-loader.h` `file_mutex`.
-- **Verify:** `ctest -L potluck -R loader-race` (`loader-race-no-mmap` preloads `libpotluck-seek-stall.so` to stall every seek; `loader-race-mmap` does five mmap loads). The mmap lookup lock is not caught by any test, also not under ThreadSanitizer.
+- **Verify:** `ctest -L potluck -R loader-race` (`loader-race-no-mmap` preloads `libpotluck-seek-stall.so` to stall every seek; `loader-race-mmap` does five mmap loads).
 - **Commits:** `0dbe1ac06`, `9ff6d8b9c` (originally `74ab8e0d0`, `a01665d30`).
 
 ## 3 and 4. Workers read their share from the model file (direct file load)
@@ -214,8 +234,9 @@ The build fails when the layout moves: protocol version other than 11.0; `RPC_CM
 | `rpc-path-confinement` | Changes 3, 4: raw `FILE_IDENTITY` requests; trailing-component lookup; `..`, `.`, empty, NUL, symlinks out, files outside, directories refused; reason codes; refusals keep the connection |
 | `parallel-upload-output` | Change 1: three workers, socket upload, output identical on three loads |
 | `parallel-upload-concurrent-mmap`, `-no-mmap` | Change 1: each worker's connection is held after 1 MiB of tensor data; passes only when all three workers received data while the others were held |
+| `parallel-upload-final-progress`, `-check-tensors`, `-user-data` | Change 1a: final cleanup only after the last load call (no `fraction=1.00` while a worker is held), `--check-tensors` loads, the `llama_model_init_from_user` callback never concurrent |
 | `loader-race-no-mmap` | Change 2: every host seek stalls 2 ms (`libpotluck-seek-stall.so`); three loads, output identical |
-| `loader-race-mmap` | Change 2: five mmap loads, output identical (does not catch a missing lock around the async-backend lookup) |
+| `loader-race-mmap` | Change 2: five mmap loads, output identical |
 | `file-load-required` | Changes 3, 4: every worker logs `[file_load] done` with `bytes` = `total`; no weight on a socket; `load_progress: fraction=1.00` once; output identical |
 | `file-load-no-capability`, `-refused`, `-identity-mismatch` | Required mode: one `rpc_file_load_required:` line with the right reason; exit 1; no tensor data sent |
 | `file-load-fallback` | Default mode: a matching worker reads its share, a mismatching and a plain one get theirs over the socket |
@@ -228,7 +249,7 @@ The build fails when the layout moves: protocol version other than 11.0; `RPC_CM
 | `spec-ngram-replay`, `spec-rs-window`, `draft-rollback-archs` | Change 24 |
 | `known-gap-unreachable-worker-loads-locally` | In required mode an unreachable endpoint is dropped (upstream `6122b566b`) and the model loads on what is left. Fails when that changes, which is then a decision to make |
 
-**Not covered by tests:** the lock around the `mmap_async_by_buf` lookup (change 2); a worker that refuses a read mid-load; the progress lines' rate limits; Vulkan and CUDA (the tests are CPU only; see each entry's `test-backend-ops` command); changes 9 and 16 (no test, see their entries).
+**Not covered by tests:** a worker that refuses a read mid-load; the progress lines' rate limits; Vulkan and CUDA (the tests are CPU only; see each entry's `test-backend-ops` command); changes 9 and 16 (no test, see their entries).
 
 ## Builds and releases
 
