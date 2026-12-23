@@ -1,9 +1,14 @@
 # Regression tests for the Potluck fork's own changes (CHANGELOG_FOR_POTLUCK.md, Part 2, "Tests").
 # Run only these: ctest -L potluck. They need python3 with numpy (for gguf-py), llama-server, ggml-rpc-server,
-# llama-fit-params and test-llama-archs.
+# llama-fit-params, test-llama-archs and test-user-tensor-data.
 
 add_library(potluck-seek-stall MODULE seek-stall.c)
 target_link_libraries(potluck-seek-stall PRIVATE ${CMAKE_DL_LIBS})
+
+# change 1: the user set_tensor_data callback of llama_model_init_from_user, called by the parallel loader threads
+add_executable(test-user-tensor-data test-user-tensor-data.cpp)
+target_compile_features(test-user-tensor-data PRIVATE cxx_std_17)
+target_link_libraries(test-user-tensor-data PRIVATE llama ggml)
 
 set(POTLUCK_TEST_CMD
     python3 ${CMAKE_CURRENT_SOURCE_DIR}/potluck_tests.py
@@ -12,6 +17,7 @@ set(POTLUCK_TEST_CMD
     --seek-stall $<TARGET_FILE:potluck-seek-stall>
     --fit-params $<TARGET_FILE:llama-fit-params>
     --archs      $<TARGET_FILE:test-llama-archs>
+    --user-data  $<TARGET_FILE:test-user-tensor-data>
     --work       ${CMAKE_CURRENT_BINARY_DIR}/work)
 
 function(potluck_test name)
@@ -36,6 +42,9 @@ potluck_test(rpc-path-confinement)
 potluck_test(parallel-upload-output)
 potluck_test(parallel-upload-concurrent-mmap)
 potluck_test(parallel-upload-concurrent-no-mmap)
+potluck_test(parallel-upload-final-progress)
+potluck_test(parallel-upload-check-tensors)
+potluck_test(parallel-upload-user-data)
 potluck_test(loader-race-no-mmap)
 potluck_test(loader-race-mmap)
 potluck_test(file-load-required)

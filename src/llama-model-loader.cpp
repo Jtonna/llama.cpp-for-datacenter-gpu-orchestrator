@@ -1901,12 +1901,35 @@ bool llama_model_loader::load_all_data(
         llama_progress_callback progress_callback,
         void * progress_callback_user_data) {
     if (files.empty()) {
+        // the caller's callback (llama_model_init_from_user) need not be thread-safe: mtmd's, for one, seeks and reads
+        // one shared stream. Sibling load_all_data threads call it one tensor at a time.
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (load_cancelled.load(std::memory_order_relaxed)) {
+                return false;
+            }
+            std::lock_guard<std::mutex> lk(load_mutex);
             set_tensor_data(t, set_tensor_data_ud);
         }
         return true;
     }
     GGML_ASSERT(size_data != 0 && "call init_mappings() first");
+
+    // the final cleanup (unmapping, last progress callback) belongs to the last load_all_data call still running, so
+    // it never unmaps what a sibling call still reads (check_tensors validation, uploads in flight)
+    {
+        std::lock_guard<std::mutex> lk(load_mutex);
+        n_load_active++;
+    }
+    struct load_active_guard {
+        llama_model_loader & ml;
+        bool released = false;
+        ~load_active_guard() {
+            if (!released) {
+                std::lock_guard<std::mutex> lk(ml.load_mutex);
+                ml.n_load_active--;
+            }
+        }
+    } active_guard{*this};
 
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
 
@@ -2007,22 +2030,33 @@ bool llama_model_loader::load_all_data(
             ggml_backend_name(upload_backend));
     }
 
-    // Per-buffer async set_tensor backends for the mmap path. Populated lazily and
-    // shared across successive load_all_data calls on this loader so a multi-endpoint
-    // split (one ctx per PS5/RPC server) pipelines the uploads onto independent
-    // dispatcher threads instead of serialising on the loader thread. Drained by
-    // llama_model_loader::finalize_async_uploads(). This setup runs under load_mutex
-    // because sibling load_all_data calls may be executing on other threads.
-    // Note: we deliberately require only caps.async + caps.events here (not host_buffer),
-    // because RPC backends don't expose host_buffer but DO support async set_tensor for
-    // mmap-sourced pointers (the mapping is stable for the load's lifetime). The upload_backend
-    // lambda above keeps its host_buffer requirement because that path needs pinned memory.
+    // Per-buffer async set_tensor backends for the mmap path, owned by this call: each load_all_data call (one per
+    // context, so one per RPC server, on its own thread) queues its tensors on its own backends and drains them before
+    // it returns, so no upload of this call is in flight when the final cleanup unmaps the file.
+    // Only caps.async + caps.events are required here (not host_buffer): RPC backends have no host buffer but take
+    // async sets from the mapping, which stays valid until the cleanup. The upload_backend lambda above keeps its
+    // host_buffer requirement because that path needs pinned memory.
+    // As in upload_backend, only the device's own buffer type qualifies: a split buffer type (CUDA -sm row, SYCL)
+    // spans several devices, and set_tensor_async on this one device's backend would be the wrong backend.
+    struct mmap_async_backends {
+        std::unordered_map<ggml_backend_buffer_t, ggml_backend_t> by_buf;
+        void drain() {
+            for (auto & kv : by_buf) {
+                ggml_backend_synchronize(kv.second);
+            }
+        }
+        ~mmap_async_backends() {
+            drain();
+            for (auto & kv : by_buf) {
+                ggml_backend_free(kv.second);
+            }
+        }
+    } mmap_async;
     const auto call_t0 = std::chrono::steady_clock::now();
     const auto thread_id = std::hash<std::thread::id>{}(std::this_thread::get_id()) & 0xffff;
     if (use_mmap && !check_tensors) {
-        std::lock_guard<std::mutex> lk(load_mutex);
         for (ggml_backend_buffer_t buf : bufs) {
-            if (!buf || mmap_async_by_buf.count(buf)) {
+            if (!buf || mmap_async.by_buf.count(buf)) {
                 continue;
             }
             if (ggml_backend_buffer_is_host(buf)) {
@@ -2031,6 +2065,11 @@ bool llama_model_loader::load_all_data(
             auto * buft = ggml_backend_buffer_get_type(buf);
             auto * dev  = buft ? ggml_backend_buft_get_device(buft) : nullptr;
             if (!dev) {
+                continue;
+            }
+            if (buft != ggml_backend_dev_buffer_type(dev)) {
+                LLAMA_LOG_DEBUG("%s: buffer type %s is not the default buffer type of device %s, no async upload\n",
+                    __func__, ggml_backend_buft_name(buft), ggml_backend_dev_name(dev));
                 continue;
             }
             ggml_backend_dev_props props;
@@ -2042,7 +2081,7 @@ bool llama_model_loader::load_all_data(
             if (!be) {
                 continue;
             }
-            mmap_async_by_buf[buf] = { be, true };
+            mmap_async.by_buf[buf] = be;
             LLAMA_LOG_INFO("%s: async RPC upload enabled for buffer type %s on device %s (tid=%04zx)\n",
                 __func__, ggml_backend_buft_name(buft), ggml_backend_dev_name(dev), thread_id);
         }
@@ -2155,17 +2194,14 @@ bool llama_model_loader::load_all_data(
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
-                // mmap pointers are stable for the lifetime of the mapping, so fire-and-forget
-                // via the tensor's own buffer backend when it supports async set_tensor.
-                // Sibling load_all_data threads insert into mmap_async_by_buf (setup above) while this thread is
-                // loading, so the lookup is done under load_mutex and only the backend pointer is copied out; the
-                // entry is not erased or freed before finalize_async_uploads(), which runs after all threads joined.
+                // mmap pointers stay valid until the final cleanup, which waits for this call to drain, so
+                // fire-and-forget via the tensor's own buffer backend when it supports async set_tensor.
+                // The map belongs to this call, so the lookup needs no lock.
                 ggml_backend_t async_backend = nullptr;
                 {
-                    std::lock_guard<std::mutex> lk(load_mutex);
-                    auto it = mmap_async_by_buf.find(cur->buffer);
-                    if (it != mmap_async_by_buf.end()) {
-                        async_backend = it->second.backend;
+                    auto it = mmap_async.by_buf.find(cur->buffer);
+                    if (it != mmap_async.by_buf.end()) {
+                        async_backend = it->second;
                     }
                 }
                 if (async_backend) {
@@ -2289,10 +2325,15 @@ bool llama_model_loader::load_all_data(
         }
     }
 
-    // mmap_async_by_buf is NOT drained here: a sibling load_all_data call may still be
-    // in flight on another endpoint, and we want this upload to overlap with it. The
-    // owning llama_model_loader drains + frees in finalize_async_uploads() after the
-    // outer loop over ctx_bufs.
+    // wait for this call's async mmap uploads; sibling calls drain theirs on their own threads, so the uploads
+    // to different RPC servers still overlap
+    if (!mmap_async.by_buf.empty()) {
+        const auto t_drain = std::chrono::steady_clock::now();
+        mmap_async.drain();
+        LLAMA_LOG_INFO("%s: drained %zu async upload backend(s) in %.2f s (tid=%04zx)\n", __func__,
+            mmap_async.by_buf.size(),
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_drain).count(), thread_id);
+    }
 
     // free temporary resources used for async uploads
     for (auto * event : events) {
@@ -2317,15 +2358,16 @@ bool llama_model_loader::load_all_data(
         throw std::runtime_error("found tensors with invalid data");
     }
 
-    // check if this is the last call and do final cleanup. In the threaded case,
-    // only one thread may run the fragment unmap / final progress callback — guard
-    // the whole block with load_mutex and gate on "this thread saw size_done hit size_data
-    // for the first time". `size_done` is only mutated under load_mutex above, so a
-    // same-locked read here is race-free.
+    // check if this is the last call and do final cleanup. In the threaded case, only the last load_all_data call
+    // still running may unmap fragments and send the final progress callback: a sibling call can have counted all of
+    // its bytes into size_done and still be validating tensors (check_tensors) or draining its uploads, both of which
+    // read the mapping. n_load_active and size_done change only under load_mutex.
     bool do_final_cleanup = false;
     {
         std::lock_guard<std::mutex> lk(load_mutex);
-        if (size_done >= size_data && !final_cleanup_done) {
+        n_load_active--;
+        active_guard.released = true;
+        if (n_load_active == 0 && size_done >= size_data && !final_cleanup_done) {
             final_cleanup_done = true;
             do_final_cleanup = true;
         }
@@ -2361,24 +2403,6 @@ void llama_model_loader::finalize_async_uploads() {
         LLAMA_LOG_INFO("%s: %zu tensors (%.2f MiB) were read by RPC servers from their own copy of the model file\n",
             __func__, rpc_file_tensors, rpc_file_bytes / 1024.0 / 1024.0);
     }
-    if (mmap_async_by_buf.empty()) {
-        return;
-    }
-    LLAMA_LOG_INFO("%s: draining %zu async RPC upload backend(s)\n", __func__, mmap_async_by_buf.size());
-    const auto t0 = std::chrono::steady_clock::now();
-    for (auto & kv : mmap_async_by_buf) {
-        if (kv.second.backend) {
-            ggml_backend_synchronize(kv.second.backend);
-        }
-    }
-    const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - t0;
-    LLAMA_LOG_INFO("%s: async RPC upload drain took %.2f s\n", __func__, elapsed.count());
-    for (auto & kv : mmap_async_by_buf) {
-        if (kv.second.owned && kv.second.backend) {
-            ggml_backend_free(kv.second.backend);
-        }
-    }
-    mmap_async_by_buf.clear();
 }
 
 std::string llama_model_loader::ftype_name() const {
