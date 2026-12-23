@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -30,7 +31,10 @@ struct user_data {
     std::atomic<int>     inside{0};
     std::atomic<int>     max_inside{0};
     std::atomic<int64_t> n_calls{0};
+    std::atomic<int64_t> n_found{0};
     std::atomic<bool>    read_failed{false};
+    std::mutex               names_mutex;
+    std::vector<std::string> missing; // tensors libllama made that the file does not have
 };
 
 static void set_tensor_data(ggml_tensor * tensor, void * p) {
@@ -42,8 +46,22 @@ static void set_tensor_data(ggml_tensor * tensor, void * p) {
 
     const int64_t id = gguf_find_tensor(ud.meta, ggml_get_name(tensor));
     if (id < 0) {
-        ud.read_failed = true;
+        // optional tensors that libllama creates itself (biases, scales): neutral values, as mtmd gives them, so the
+        // model computes what the file's model computes
+        const std::string name = ggml_get_name(tensor);
+        {
+            std::lock_guard<std::mutex> lk(ud.names_mutex);
+            ud.missing.push_back(name);
+        }
+        if (tensor->type != GGML_TYPE_F32) {
+            ud.read_failed = true;
+        } else {
+            const bool one = name.size() >= 5 && name.compare(name.size() - 5, 5, "scale") == 0;
+            std::vector<float> w(ggml_nelements(tensor), one ? 1.0f : 0.0f);
+            ggml_backend_tensor_set(tensor, w.data(), 0, ggml_nbytes(tensor));
+        }
     } else {
+        ud.n_found++;
         std::vector<char> buf(ggml_nbytes(tensor));
         // as mtmd does: one stream, seek then read, two separate steps
         ud.in.seekg((std::streamoff) (ud.data_offset + gguf_get_tensor_offset(ud.meta, id)));
@@ -158,14 +176,18 @@ int main(int argc, char ** argv) {
     gguf_free(ud.meta);
 
     int rc = 0;
-    printf("callback calls %lld, tensors %lld, max concurrent callbacks %d\n",
-           (long long) ud.n_calls.load(), (long long) n_tensors, ud.max_inside.load());
+    printf("callback calls %lld (%lld file tensors, %zu made by libllama), file tensors %lld, max concurrent callbacks %d\n",
+           (long long) ud.n_calls.load(), (long long) ud.n_found.load(), ud.missing.size(), (long long) n_tensors,
+           ud.max_inside.load());
+    for (size_t i = 0; i < ud.missing.size() && i < 8; i++) {
+        printf("  made by libllama: %s\n", ud.missing[i].c_str());
+    }
     if (ud.max_inside.load() != 1) {
         fprintf(stderr, "FAIL: set_tensor_data ran on %d threads at once\n", ud.max_inside.load());
         rc = 1;
     }
-    if (ud.n_calls.load() != n_tensors) {
-        fprintf(stderr, "FAIL: %lld callback calls for %lld tensors\n", (long long) ud.n_calls.load(), (long long) n_tensors);
+    if (ud.n_found.load() != n_tensors) {
+        fprintf(stderr, "FAIL: %lld callback calls for the %lld tensors of the file\n", (long long) ud.n_found.load(), (long long) n_tensors);
         rc = 1;
     }
     if (ud.read_failed.load()) {
