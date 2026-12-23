@@ -4,7 +4,8 @@
 // RPC workers, so there are at least two contexts and two loader threads, and checks:
 //   - the callback never runs on two threads at once;
 //   - it is called once per tensor;
-//   - the logits of a short prompt are bit-identical to the same model loaded from the file.
+//   - the logits of a short prompt match the same model loaded from the file (to float rounding: libllama adds
+//     zero biases and unit rope factors that the file does not have).
 //
 //   test-user-tensor-data <model.gguf> <host:port>[,<host:port>...]
 
@@ -13,7 +14,9 @@
 #include "gguf.h"
 #include "llama.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -56,7 +59,8 @@ static void set_tensor_data(ggml_tensor * tensor, void * p) {
         if (tensor->type != GGML_TYPE_F32) {
             ud.read_failed = true;
         } else {
-            const bool one = name.size() >= 5 && name.compare(name.size() - 5, 5, "scale") == 0;
+            const bool one = (name.size() >= 5 && name.compare(name.size() - 5, 5, "scale") == 0) ||
+                             name == "rope_freqs.weight";
             std::vector<float> w(ggml_nelements(tensor), one ? 1.0f : 0.0f);
             ggml_backend_tensor_set(tensor, w.data(), 0, ggml_nbytes(tensor));
         }
@@ -194,9 +198,23 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "FAIL: a tensor read in the callback failed\n");
         rc = 1;
     }
-    if (ref.empty() || got.size() != ref.size() || memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) != 0) {
-        fprintf(stderr, "FAIL: logits differ from the model loaded from the file (%zu vs %zu values)\n", got.size(), ref.size());
+    // the zero biases and unit rope factors add ops the file's model does not have, so allow float rounding; a weight
+    // read from the wrong offset changes the logits far more than that
+    if (ref.empty() || got.size() != ref.size()) {
+        fprintf(stderr, "FAIL: no logits (%zu vs %zu values)\n", got.size(), ref.size());
         rc = 1;
+    } else {
+        double max_ref = 0.0, max_diff = 0.0;
+        for (size_t i = 0; i < ref.size(); i++) {
+            max_ref  = std::max(max_ref,  (double) std::fabs(ref[i]));
+            max_diff = std::max(max_diff, (double) std::fabs(ref[i] - got[i]));
+        }
+        const bool same = memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0;
+        printf("logits: %s, max |diff| %.3g, max |ref| %.3g\n", same ? "bit-identical" : "differ", max_diff, max_ref);
+        if (max_diff > 1e-4 * std::max(1.0, max_ref)) {
+            fprintf(stderr, "FAIL: logits differ from the model loaded from the file\n");
+            rc = 1;
+        }
     }
     if (rc == 0) {
         printf("ok\n");

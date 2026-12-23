@@ -741,7 +741,7 @@ def c_parallel_check_tensors(h: Harness) -> None:
 def c_parallel_user_data(h: Harness) -> None:
     """Change 1 follow-up: llama_model_init_from_user with the layers on two RPC workers (three contexts, three loader
     threads) and a callback that seeks and reads one shared stream, as mtmd's does: the callback never runs on two
-    threads at once, once per tensor, and the logits equal those of the model loaded from the file."""
+    threads at once, once per tensor, and the logits match those of the model loaded from the file."""
     check(h.user_data_bin is not None, "--user-data was not given")
     workers = [h.worker(name=f"worker{i}") for i in range(2)]
     log = h.logpath("user-data")
@@ -750,7 +750,7 @@ def c_parallel_user_data(h: Harness) -> None:
         p = subprocess.run([h.user_data_bin, str(h.model), ",".join(f"127.0.0.1:{w.port}" for w in workers)],
                            stdout=out, stderr=subprocess.STDOUT, env=full_env, timeout=600)
     text = log.read_text(errors="replace")
-    print("\n".join(ln for ln in text.splitlines() if "callback calls" in ln or "made by" in ln or "FAIL" in ln))
+    print("\n".join(ln for ln in text.splitlines() if "callback calls" in ln or "logits:" in ln or "FAIL" in ln))
     check(p.returncode == 0 and "\nok" in text,
           f"test-user-tensor-data exited {p.returncode}, see {log}:\n" + "\n".join(text.splitlines()[-40:]))
 
