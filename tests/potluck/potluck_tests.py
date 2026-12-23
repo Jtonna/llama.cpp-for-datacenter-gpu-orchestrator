@@ -133,6 +133,7 @@ class Harness:
         self.seek_stall = args.seek_stall
         self.fit_bin = args.fit_params
         self.archs_bin = args.archs
+        self.user_data_bin = args.user_data
         self.root = Path(args.work).resolve()
         self.dir = self.root / case
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -679,6 +680,80 @@ def c_parallel_concurrent_nommap(h: Harness) -> None:
     parallel_concurrency(h, "none")
 
 
+@case("parallel-upload-final-progress")
+def c_parallel_final_progress(h: Harness) -> None:
+    """Change 1 follow-up: the final cleanup (unmap, last progress callback) runs only in the last load_all_data call to
+    finish, after it drained its own async uploads. One worker's connection is held after 1 MiB, so its loader thread
+    has queued its tensors but cannot drain them: while it is held the other contexts finish, no
+    'load_progress: fraction=1.00' is logged, and every RPC buffer took the async path (its device's own buffer type).
+    After the release: 1.00 exactly once, after the last context finished; output identical."""
+    ref = reference(h)
+    workers = [h.worker(name=f"worker{i}") for i in range(3)]
+    proxies = [h.proxy(workers[0], hold_after=1 * MiB)] + [h.proxy(w) for w in workers[1:]]
+    host = h.host([x.port for x in proxies], env={"LLAMA_RPC_FILE_LOAD": "0"}, extra=["-lm", "mmap"])
+    done_mark = "context load completed"
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        check(host.proc.alive(), "llama-server exited during the load")
+        log = host.proc.text()
+        n_rpc = log.count("async RPC upload enabled")
+        # the host CPU context and two RPC contexts finish; the held one cannot
+        if proxies[0].held.is_set() and log.count(done_mark) >= n_rpc and n_rpc == 3:
+            break
+        time.sleep(0.05)
+    time.sleep(1.0)
+    log = host.proc.text()
+    held = proxies[0].held.is_set()
+    proxies[0].release.set()
+    check(held, "the first worker's connection was never held")
+    check(log.count("async RPC upload enabled") == 3,
+          f"{log.count('async RPC upload enabled')} RPC buffers took the async upload path, expected 3")
+    check("load_progress: fraction=1.00" not in log,
+          "'load_progress: fraction=1.00' was logged while a worker's uploads were still held: the final cleanup ran "
+          "before the last load_all_data call finished")
+    host.wait_ready()
+    log = host.proc.text()
+    check(log.count("load_progress: fraction=1.00") == 1,
+          f"'load_progress: fraction=1.00' logged {log.count('load_progress: fraction=1.00')} times, expected once")
+    check(log.index("load_progress: fraction=1.00") > log.rindex(done_mark),
+          "the final progress line came before the last context finished loading")
+    out = host.complete()
+    check(out == ref, f"output differs from the local reference\n  got: {out['tokens']}\n  ref: {ref['tokens']}")
+
+
+@case("parallel-upload-check-tensors")
+def c_parallel_check_tensors(h: Harness) -> None:
+    """Change 1 follow-up: --check-tensors with mmap validates every tensor on a future that reads the mapping, in every
+    loader thread; the unmap must wait for the last one. Three loads with three workers: output identical, final
+    progress line once each."""
+    ref = reference(h)
+    workers = [h.worker(name=f"worker{i}") for i in range(3)]
+    for i in range(3):
+        host = load_and_compare(h, [w.port for w in workers], ref, {"LLAMA_RPC_FILE_LOAD": "0"},
+                                extra=["-lm", "mmap", "--check-tensors"], name=f"host{i}")
+        log = host.proc.text()
+        check(log.count("load_progress: fraction=1.00") == 1,
+              f"load {i}: 'load_progress: fraction=1.00' logged {log.count('load_progress: fraction=1.00')} times")
+        host.stop()
+
+
+@case("parallel-upload-user-data")
+def c_parallel_user_data(h: Harness) -> None:
+    """Change 1 follow-up: llama_model_init_from_user with the layers on two RPC workers (three contexts, three loader
+    threads) and a callback that seeks and reads one shared stream, as mtmd's does: the callback never runs on two
+    threads at once, once per tensor, and the logits equal those of the model loaded from the file."""
+    check(h.user_data_bin is not None, "--user-data was not given")
+    workers = [h.worker(name=f"worker{i}") for i in range(2)]
+    log = h.logpath("user-data")
+    full_env = {k: v for k, v in os.environ.items() if k not in Proc.SCRUB}
+    with open(log, "wb") as out:
+        p = subprocess.run([h.user_data_bin, str(h.model), ",".join(f"127.0.0.1:{w.port}" for w in workers)],
+                           stdout=out, stderr=subprocess.STDOUT, env=full_env, timeout=600)
+    text = log.read_text(errors="replace")
+    print("\n".join(ln for ln in text.splitlines() if "callback calls" in ln or "FAIL" in ln))
+    check(p.returncode == 0 and "\nok" in text, f"test-user-tensor-data exited {p.returncode}, see {log}")
+
+
 @case("parallel-upload-output")
 def c_parallel_output(h: Harness) -> None:
     """Change 1: three CPU workers, socket upload, output identical to the local run on three loads."""
@@ -1181,6 +1256,7 @@ def main() -> int:
     ap.add_argument("--seek-stall", required=True)
     ap.add_argument("--fit-params", default=None)
     ap.add_argument("--archs", default=None)
+    ap.add_argument("--user-data", default=None)
     ap.add_argument("--work", required=True)
     ap.add_argument("case", choices=sorted(CASES))
     args = ap.parse_args()

@@ -274,19 +274,10 @@ struct llama_model_loader {
             llama_progress_callback progress_callback,
             void * progress_callback_user_data);
 
-    // Async RPC upload state: load_all_data populates this lazily across calls so
-    // sibling (ctx, bufs) pairs can pipeline onto different RPC endpoints; drained
-    // and torn down by finalize_async_uploads() after the outer load loop.
-    struct mmap_async_ctx {
-        ggml_backend_t backend = nullptr;
-        bool           owned   = false;
-    };
-    std::unordered_map<ggml_backend_buffer_t, mmap_async_ctx> mmap_async_by_buf;
-    // Guards cross-thread state when load_all_data runs on sibling threads: the async
-    // map above (every insert and every lookup while load_all_data threads may run;
-    // finalize_async_uploads() runs after they joined), size_done, the progress_callback
-    // invocation, mmaps_used entries, lmlocks->at(idx)->grow_to writes, and the
-    // final-cleanup gate.
+    // Guards cross-thread state when load_all_data runs on sibling threads: size_done, n_load_active, the
+    // progress_callback invocation, the user set_tensor_data callback (llama_model_init_from_user), mmaps_used
+    // entries, lmlocks->at(idx)->grow_to writes, and the final-cleanup gate. The async mmap upload backends are
+    // local to each load_all_data call.
     std::mutex load_mutex;
     // Serialises positioned reads (seek + read) on the llama_file handles. Without mmap every load_all_data
     // thread reads through the same handle, whose file position is shared: a seek by one thread between another
@@ -295,9 +286,12 @@ struct llama_model_loader {
     // Set when a thread's progress_callback returns false; peer threads check it between
     // tensors and bail out cooperatively.
     std::atomic<bool> load_cancelled{false};
-    // Guarded by load_mutex; claimed once by whichever thread first sees size_done >= size_data.
+    // Guarded by load_mutex: load_all_data calls (from files) still running. The final cleanup runs once, in the call
+    // that brings it to 0 with size_done >= size_data.
+    int  n_load_active      = 0;
     bool final_cleanup_done = false;
 
+    // after every load_all_data call has returned: logs the direct file load summary
     void finalize_async_uploads();
 
     // RPC direct file load (fork extension): when an RPC server advertises it, tensors in its buffers

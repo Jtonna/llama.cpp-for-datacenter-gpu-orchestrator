@@ -2192,8 +2192,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // load tensor data — if more than one (ctx, bufs) pair exists, run each in its
     // own thread so independent RPC endpoints fill their dispatcher queues concurrently
     // instead of serialising on a single loader thread. The mutexes inside
-    // llama_model_loader guard shared state (size_done, progress callback,
-    // mmap_async_by_buf, mmaps_used, lmlocks->grow_to, final-cleanup gate).
+    // llama_model_loader guard shared state (size_done, progress callback, the user
+    // set_tensor_data callback, mmaps_used, lmlocks->grow_to, final-cleanup gate).
     {
         std::vector<std::thread> workers;
         std::vector<std::exception_ptr> worker_errors(ctx_bufs.size());
@@ -2211,6 +2211,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 } catch (...) {
                     worker_errors[i] = std::current_exception();
                     worker_failed.store(true, std::memory_order_relaxed);
+                    ml.load_cancelled.store(true, std::memory_order_relaxed); // the sibling threads stop at their next tensor
                 }
             });
         }
